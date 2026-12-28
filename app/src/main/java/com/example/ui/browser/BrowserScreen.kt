@@ -63,6 +63,7 @@ import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.VerifiedUser
@@ -139,15 +140,21 @@ fun BrowserScreen(
     val bridgeMapping by viewModel.bridgeMapping.collectAsStateWithLifecycle()
     val history by viewModel.history.collectAsStateWithLifecycle()
     val darkMode by viewModel.darkMode.collectAsStateWithLifecycle()
+    val alwaysHttps by viewModel.alwaysHttps.collectAsStateWithLifecycle()
+    val bypassCopyRestrictions by viewModel.bypassCopyRestrictions.collectAsStateWithLifecycle()
     val adBlockSettings by viewModel.adBlockSettings.collectAsStateWithLifecycle()
+    val adBlockProviders by viewModel.adBlockProviders.collectAsStateWithLifecycle()
+    val providerLoading by viewModel.providerLoading.collectAsStateWithLifecycle()
     val adBlockStats by viewModel.adBlockStats.collectAsStateWithLifecycle()
 
     val bookmarkSheet by viewModel.bookmarkSheet.collectAsStateWithLifecycle()
+    val contextMenuState by viewModel.contextMenuState.collectAsStateWithLifecycle()
     val showAdBlockSheet by viewModel.showAdBlockSheet.collectAsStateWithLifecycle()
     val showSyncSheet by viewModel.showSyncSheet.collectAsStateWithLifecycle()
     val showHtmlSheet by viewModel.showHtmlSheet.collectAsStateWithLifecycle()
     val showTabsSheet by viewModel.showTabsSheet.collectAsStateWithLifecycle()
     val showHistorySheet by viewModel.showHistorySheet.collectAsStateWithLifecycle()
+    val showSettingsScreen by viewModel.showSettingsScreen.collectAsStateWithLifecycle()
 
     val activeTab = remember(tabs, activeTabId) {
         tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
@@ -235,7 +242,7 @@ fun BrowserScreen(
         }
     }
 
-    BackHandler(enabled = activeTab.canGoBack || !activeTab.isHome) {
+    BackHandler(enabled = !showSettingsScreen && (activeTab.canGoBack || !activeTab.isHome)) {
         viewModel.triggerBack()
     }
 
@@ -305,17 +312,13 @@ fun BrowserScreen(
                     showOverflowMenu = false
                     viewModel.openHomeTab()
                 },
-                onOpenHtmlSettings = {
-                    showOverflowMenu = false
-                    viewModel.setShowHtmlSheet(true)
-                },
                 onOpenHistory = {
                     showOverflowMenu = false
                     viewModel.setShowHistorySheet(true)
                 },
-                onOpenSyncSettings = {
+                onOpenSettings = {
                     showOverflowMenu = false
-                    viewModel.setShowSyncSheet(true)
+                    viewModel.setShowSettingsScreen(true)
                 },
                 onOpenAdBlock = {
                     showOverflowMenu = false
@@ -324,10 +327,6 @@ fun BrowserScreen(
                 onToggleDesktop = {
                     showOverflowMenu = false
                     viewModel.toggleDesktopMode()
-                },
-                onToggleDarkMode = {
-                    showOverflowMenu = false
-                    viewModel.toggleDarkMode()
                 },
                 onCopyUrl = {
                     showOverflowMenu = false
@@ -381,8 +380,6 @@ fun BrowserScreen(
             // Blank New Tab quick-start view
             if (activeTab.isNewTab) {
                 NewTabView(
-                    links = document.links,
-                    onOpenUrl = { url -> viewModel.navigateFromOmnibox(url) },
                     onOpenXopenerHome = { viewModel.openHomeTab() },
                     onFocusOmnibox = {
                         omniboxText = ""
@@ -490,6 +487,62 @@ fun BrowserScreen(
             onClearAll = { viewModel.clearHistoryOnly() }
         )
     }
+
+    contextMenuState?.let { ctxState ->
+        WebContextMenuSheet(
+            state = ctxState,
+            onDismiss = { viewModel.dismissWebContextMenu() },
+            onOpenLinkNewTab = { url -> viewModel.openNewTab(url, makeActive = true) },
+            onCopyLinkUrl = { url ->
+                val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cb.setPrimaryClip(ClipData.newPlainText("URL", url))
+                viewModel.showMessage(context.getString(R.string.url_copied))
+            },
+            onCopyLinkText = { text ->
+                val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cb.setPrimaryClip(ClipData.newPlainText("Link Text", text))
+                viewModel.showMessage(context.getString(R.string.ctx_link_text_copied))
+            },
+            onSearchImageGoogle = { imgUrl ->
+                viewModel.openGoogleImageSearch(imgUrl)
+            },
+            onOpenImageNewTab = { imgUrl ->
+                viewModel.openNewTab(imgUrl, makeActive = true)
+            },
+            onCopyImageUrl = { imgUrl ->
+                val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cb.setPrimaryClip(ClipData.newPlainText("Image URL", imgUrl))
+                viewModel.showMessage(context.getString(R.string.ctx_image_url_copied))
+            }
+        )
+    }
+
+    if (showSettingsScreen) {
+        SettingsScreen(
+            darkMode = darkMode,
+            alwaysHttps = alwaysHttps,
+            bypassCopyRestrictions = bypassCopyRestrictions,
+            adBlockSettings = adBlockSettings,
+            builtInDomainCount = viewModel.adBlocker.getBuiltInDomainCount(),
+            providers = adBlockProviders,
+            providerLoading = providerLoading,
+            htmlInfo = htmlInfo,
+            onClose = { viewModel.setShowSettingsScreen(false) },
+            onToggleDarkMode = { viewModel.toggleDarkMode() },
+            onToggleAlwaysHttps = { viewModel.setAlwaysHttps(it) },
+            onToggleBypassCopy = { viewModel.setBypassCopyRestrictions(it) },
+            onToggleAdBlock = { viewModel.setAdBlockEnabled(it) },
+            onToggleCosmetic = { viewModel.setCosmeticFilterEnabled(it) },
+            onTogglePopup = { viewModel.setPopupBlockEnabled(it) },
+            onAddProvider = { url, name -> viewModel.addAdBlockProvider(url, name) },
+            onToggleProvider = { id, enabled -> viewModel.toggleAdBlockProvider(id, enabled) },
+            onRefreshProvider = { provider -> viewModel.refreshAdBlockProvider(provider) },
+            onRemoveProvider = { id -> viewModel.removeAdBlockProvider(id) },
+            onOpenHtmlSettings = { viewModel.setShowHtmlSheet(true) },
+            onOpenTxtSettings = { viewModel.setShowSyncSheet(true) },
+            onClearHistoryAndCache = { viewModel.clearCache() }
+        )
+    }
 }
 
 @Composable
@@ -577,12 +630,10 @@ private fun OperaBottomDock(
     onForward: () -> Unit,
     onReloadOrStop: () -> Unit,
     onHome: () -> Unit,
-    onOpenHtmlSettings: () -> Unit,
     onOpenHistory: () -> Unit,
-    onOpenSyncSettings: () -> Unit,
+    onOpenSettings: () -> Unit,
     onOpenAdBlock: () -> Unit,
     onToggleDesktop: () -> Unit,
-    onToggleDarkMode: () -> Unit,
     onCopyUrl: () -> Unit,
     onShareUrl: () -> Unit,
     onOpenExternal: () -> Unit,
@@ -882,28 +933,6 @@ private fun OperaBottomDock(
                             onClick = onOpenHistory
                         )
                         DropdownMenuItem(
-                            text = { Text(stringResource(R.string.menu_html_settings)) },
-                            leadingIcon = {
-                                Icon(
-                                    Icons.Rounded.Code,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
-                            },
-                            onClick = onOpenHtmlSettings
-                        )
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.menu_sync_file)) },
-                            leadingIcon = {
-                                Icon(
-                                    Icons.Rounded.Description,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.secondary
-                                )
-                            },
-                            onClick = onOpenSyncSettings
-                        )
-                        DropdownMenuItem(
                             text = { Text(stringResource(R.string.menu_ad_block)) },
                             leadingIcon = {
                                 Icon(
@@ -913,6 +942,17 @@ private fun OperaBottomDock(
                                 )
                             },
                             onClick = onOpenAdBlock
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.menu_settings)) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Rounded.Settings,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            },
+                            onClick = onOpenSettings
                         )
                         if (!activeTab.isHome && !activeTab.isNewTab) {
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -951,22 +991,6 @@ private fun OperaBottomDock(
                             )
                         }
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    stringResource(R.string.menu_dark_mode) +
-                                        if (darkMode) " ✓" else ""
-                                )
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    if (darkMode) Icons.Rounded.DarkMode else Icons.Rounded.LightMode,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
-                            },
-                            onClick = onToggleDarkMode
-                        )
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.menu_clear_cache_and_history)) },
                             leadingIcon = {

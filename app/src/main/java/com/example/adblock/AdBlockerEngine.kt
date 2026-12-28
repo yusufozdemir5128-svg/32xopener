@@ -23,6 +23,9 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
     @Volatile
     var settings: AdBlockSettings = AdBlockSettings()
 
+    @Volatile
+    var customBlockedDomains: Set<String> = emptySet()
+
     fun getTotalBlocked(): Long = totalBlocked.get()
 
     fun getPageBlocked(tabId: String): Int = tabPageCounts[tabId]?.get() ?: 0
@@ -84,16 +87,30 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
         return false
     }
 
-    fun shouldBlockPopup(targetUrl: String, pageHost: String?): Boolean {
+    fun shouldBlockPopup(
+        targetUrl: String,
+        pageHost: String?,
+        isFromJsWindowOpen: Boolean = false
+    ): Boolean {
         val current = settings
         if (!current.enabled || !current.popupBlockEnabled) return false
-        val uri = runCatching { Uri.parse(targetUrl) }.getOrNull() ?: return false
-        val host = uri.host?.lowercase(Locale.ROOT) ?: return false
+        val trimmed = targetUrl.trim()
+        if (trimmed.isEmpty() || trimmed.equals("about:blank", ignoreCase = true)) {
+            return true
+        }
+        val uri = runCatching { Uri.parse(trimmed) }.getOrNull() ?: return true
+        val host = uri.host?.lowercase(Locale.ROOT)?.removePrefix("www.") ?: return true
         val normalizedPageHost = pageHost?.lowercase(Locale.ROOT)?.removePrefix("www.")
         if (normalizedPageHost != null && current.whitelistedHosts.contains(normalizedPageHost)) {
             return false
         }
-        return isDomainBlocked(host)
+        if (isDomainBlocked(host)) return true
+        // Aggressive pop-up guard: block JS-triggered cross-origin pop-ups/pop-unders
+        if (isFromJsWindowOpen && normalizedPageHost != null) {
+            val isSameSite = host == normalizedPageHost || host.endsWith(".$normalizedPageHost")
+            if (!isSameSite) return true
+        }
+        return false
     }
 
     fun createEmptyBlockedResponse(): WebResourceResponse {
@@ -109,14 +126,17 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
 
     fun isDomainBlocked(rawHost: String): Boolean {
         var host = rawHost.lowercase(Locale.ROOT).trimEnd('.')
+        val custom = customBlockedDomains
         while (host.isNotEmpty()) {
-            if (BLOCKED_DOMAINS.contains(host)) return true
+            if (BLOCKED_DOMAINS.contains(host) || custom.contains(host)) return true
             val dot = host.indexOf('.')
             if (dot < 0 || dot == host.lastIndex) break
             host = host.substring(dot + 1)
         }
         return false
     }
+
+    fun getBuiltInDomainCount(): Int = BLOCKED_DOMAINS.size
 
     private fun isBlockedPath(lowerPath: String): Boolean {
         if (lowerPath.isEmpty()) return false
@@ -177,6 +197,102 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
               (document.head || document.documentElement).appendChild(style);
             })();
         """.trimIndent()
+
+        // Aggressive JS pop-up & clickjacked pop-under guard for untrusted web pages
+        val POPUP_GUARD_JS: String = """
+            (function(){
+              if(window.__xopPopupGuardDone) return;
+              window.__xopPopupGuardDone = true;
+              const origOpen = window.open;
+              window.open = function(url, name, specs){
+                try {
+                  if (!url || String(url).trim() === '' || String(url).toLowerCase() === 'about:blank') {
+                    return null;
+                  }
+                  const target = new URL(String(url), location.href);
+                  const curHost = (location.hostname || '').replace(/^www\./, '').toLowerCase();
+                  const tgtHost = (target.hostname || '').replace(/^www\./, '').toLowerCase();
+                  const sameSite = tgtHost === curHost || tgtHost.endsWith('.' + curHost);
+                  if (!sameSite) {
+                    return null;
+                  }
+                } catch(e) {
+                  return null;
+                }
+                return origOpen ? origOpen.apply(window, arguments) : null;
+              };
+            })();
+        """.trimIndent()
+
+        // Override site-level text selection, copy, cut, and context-menu blockers
+        val BYPASS_COPY_RESTRICTIONS_JS: String = """
+            (function(){
+              if(window.__xopUnlockCopyDone) return;
+              window.__xopUnlockCopyDone = true;
+              try {
+                const style = document.createElement('style');
+                style.id = '__xop_unlock_select_css';
+                style.textContent = '*, *::before, *::after { -webkit-user-select: text !important; user-select: text !important; -webkit-touch-callout: default !important; }';
+                (document.head || document.documentElement).appendChild(style);
+              } catch(e) {}
+              const clearHandlers = (obj) => {
+                if(!obj) return;
+                try {
+                  obj.oncopy = null;
+                  obj.oncut = null;
+                  obj.onselectstart = null;
+                  obj.oncontextmenu = null;
+                  obj.ondragstart = null;
+                } catch(e) {}
+              };
+              clearHandlers(document);
+              clearHandlers(document.documentElement);
+              clearHandlers(document.body);
+              ['copy', 'cut', 'selectstart', 'contextmenu', 'dragstart'].forEach(function(evtName){
+                window.addEventListener(evtName, function(e){
+                  e.stopPropagation();
+                }, true);
+              });
+            })();
+        """.trimIndent()
+
+        private val DOMAIN_TOKEN_REGEX = Regex("^[a-z0-9.-]+\\.[a-z]{2,}$")
+
+        fun parseFilterList(rawText: String, maxDomains: Int = 60_000): Set<String> {
+            val result = HashSet<String>()
+            val lines = rawText.lineSequence()
+            for (rawLine in lines) {
+                if (result.size >= maxDomains) break
+                val line = rawLine.trim()
+                if (line.isEmpty() || line.startsWith("#") || line.startsWith("!") || line.startsWith("[")) continue
+                if (line.startsWith("@@") || line.contains("##") || line.contains("#@#")) continue
+
+                val candidate: String? = when {
+                    line.startsWith("||") -> {
+                        val cleaned = line.removePrefix("||")
+                            .substringBefore('^')
+                            .substringBefore('$')
+                            .substringBefore('/')
+                            .trim()
+                        cleaned
+                    }
+                    line.startsWith("0.0.0.0 ") || line.startsWith("127.0.0.1 ") || line.startsWith("0.0.0.0\t") || line.startsWith("127.0.0.1\t") -> {
+                        line.split(Regex("\\s+")).getOrNull(1)?.substringBefore('#')?.trim()
+                    }
+                    else -> {
+                        if (!line.contains('/') && !line.contains('*') && !line.contains(' ')) line else null
+                    }
+                }
+                val normalized = candidate?.lowercase(Locale.ROOT)?.removePrefix("www.")?.trimEnd('.') ?: continue
+                if (normalized.length > 3 &&
+                    normalized != "localhost" &&
+                    DOMAIN_TOKEN_REGEX.matches(normalized)
+                ) {
+                    result.add(normalized)
+                }
+            }
+            return result
+        }
 
         private val BLOCKED_PATH_TOKENS = arrayOf(
             "/pagead/",

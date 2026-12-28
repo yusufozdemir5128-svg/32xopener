@@ -100,6 +100,28 @@ data class HistoryEntry(
     val visitedAt: Long = System.currentTimeMillis()
 )
 
+data class AdBlockProvider(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String,
+    val url: String,
+    val enabled: Boolean = true,
+    val domainCount: Int = 0,
+    val lastUpdatedAt: Long = 0L,
+    val isBuiltIn: Boolean = false
+)
+
+data class BrowserPreferences(
+    val darkMode: Boolean = true,
+    val alwaysHttps: Boolean = true,
+    val bypassCopyRestrictions: Boolean = true
+)
+
+data class WebContextMenuState(
+    val linkUrl: String? = null,
+    val linkText: String? = null,
+    val imageUrl: String? = null
+)
+
 const val XOPENER_ASSET_HOST = "appassets.androidplatform.net"
 const val XOPENER_ORIGIN = "https://$XOPENER_ASSET_HOST"
 const val XOPENER_HOME_URL = "$XOPENER_ORIGIN/assets/xopener.html"

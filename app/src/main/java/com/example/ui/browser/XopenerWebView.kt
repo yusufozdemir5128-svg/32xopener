@@ -7,6 +7,8 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.os.Message
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
@@ -165,6 +167,7 @@ fun createConfiguredWebView(
     webView.webViewClient = object : WebViewClient() {
         @Volatile
         private var currentPageHost: String? = null
+        private val attemptedHttpsHosts = HashSet<String>()
 
         override fun shouldInterceptRequest(
             view: WebView?,
@@ -229,7 +232,17 @@ fun createConfiguredWebView(
             }
 
             return when (scheme) {
-                "http", "https" -> false
+                "http" -> {
+                    if (request?.isForMainFrame == true && viewModel.alwaysHttps.value) {
+                        val host = uri.host?.lowercase(Locale.ROOT)
+                        if (host != null && attemptedHttpsHosts.add(host)) {
+                            view?.loadUrl("https://" + urlStr.substring(7))
+                            return true
+                        }
+                    }
+                    false
+                }
+                "https" -> false
                 "mailto", "tel", "sms" -> {
                     launchExternalIntent(context, Intent(Intent.ACTION_VIEW, uri), onMessage)
                     true
@@ -244,7 +257,7 @@ fun createConfiguredWebView(
                         } else if (!fallback.isNullOrBlank() &&
                             (fallback.startsWith("http://") || fallback.startsWith("https://"))
                         ) {
-                            view?.loadUrl(fallback)
+                            view?.loadUrl(viewModel.upgradeToHttpsIfEnabled(fallback))
                         }
                     }
                     true
@@ -271,7 +284,7 @@ fun createConfiguredWebView(
 
         override fun onPageCommitVisible(view: WebView?, url: String?) {
             super.onPageCommitVisible(view, url)
-            injectCosmeticFilterIfNeeded(view, url, currentPageHost, viewModel, tab.isHome)
+            injectPageEnhancements(view, url, currentPageHost, viewModel, tab.isHome)
         }
 
         override fun onPageFinished(view: WebView?, url: String?) {
@@ -280,7 +293,7 @@ fun createConfiguredWebView(
                 currentPageHost = runCatching {
                     Uri.parse(url).host?.lowercase(Locale.ROOT)?.removePrefix("www.")
                 }.getOrNull()
-                injectCosmeticFilterIfNeeded(view, url, currentPageHost, viewModel, tab.isHome)
+                injectPageEnhancements(view, url, currentPageHost, viewModel, tab.isHome)
                 viewModel.onTabPageFinished(
                     tabId = tab.id,
                     url = url,
@@ -314,27 +327,34 @@ fun createConfiguredWebView(
             resultMsg: Message?
         ): Boolean {
             val hitResult = view?.hitTestResult
+            val hitType = hitResult?.type ?: WebView.HitTestResult.UNKNOWN_TYPE
             val targetUrl = hitResult?.extra
+            val isRealAnchorTap = hitType == WebView.HitTestResult.SRC_ANCHOR_TYPE ||
+                hitType == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
             val pageHost = view?.url?.let {
                 runCatching { Uri.parse(it).host?.lowercase(Locale.ROOT)?.removePrefix("www.") }.getOrNull()
             }
 
             if (!isUserGesture && viewModel.adBlocker.settings.popupBlockEnabled) {
+                if (!targetUrl.isNullOrBlank()) {
+                    viewModel.onPopupBlocked(tab.id, targetUrl)
+                }
                 return false
             }
 
-            if (!targetUrl.isNullOrBlank()) {
-                if (viewModel.adBlocker.shouldBlockPopup(targetUrl, pageHost)) {
-                    viewModel.onRequestBlocked(tab.id)
+            if (!targetUrl.isNullOrBlank() && isRealAnchorTap) {
+                if (viewModel.adBlocker.shouldBlockPopup(targetUrl, pageHost, isFromJsWindowOpen = false)) {
+                    viewModel.onPopupBlocked(tab.id, targetUrl)
                     return false
                 }
-                if (targetUrl.startsWith("http://") || targetUrl.startsWith("https://")) {
-                    viewModel.openNewTab(targetUrl, makeActive = true)
+                val upgraded = viewModel.upgradeToHttpsIfEnabled(targetUrl)
+                if (upgraded.startsWith("http://") || upgraded.startsWith("https://")) {
+                    viewModel.openNewTab(upgraded, makeActive = true)
                     return false
                 }
             }
 
-            // Handle JS-triggered window.open() via a temporary transport WebView
+            // JS window.open() or clickjacked overlay: inspect destination aggressively
             val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
             val tempWebView = WebView(context)
             tempWebView.settings.javaScriptEnabled = false
@@ -344,12 +364,10 @@ fun createConfiguredWebView(
                     req: WebResourceRequest?
                 ): Boolean {
                     val dest = req?.url?.toString().orEmpty()
-                    if (dest.startsWith("http://") || dest.startsWith("https://")) {
-                        if (viewModel.adBlocker.shouldBlockPopup(dest, pageHost)) {
-                            viewModel.onRequestBlocked(tab.id)
-                        } else {
-                            viewModel.openNewTab(dest, makeActive = true)
-                        }
+                    if (viewModel.adBlocker.shouldBlockPopup(dest, pageHost, isFromJsWindowOpen = !isRealAnchorTap)) {
+                        viewModel.onPopupBlocked(tab.id, dest)
+                    } else if (dest.startsWith("http://") || dest.startsWith("https://")) {
+                        viewModel.openNewTab(viewModel.upgradeToHttpsIfEnabled(dest), makeActive = true)
                     }
                     temp?.destroy()
                     return true
@@ -361,6 +379,67 @@ fun createConfiguredWebView(
         }
     }
 
+    // Long-press context menu for links & images (with Google Lens image search)
+    if (!tab.isHome) {
+        webView.setOnLongClickListener { view ->
+            val wv = view as? WebView ?: return@setOnLongClickListener false
+            val hit = wv.hitTestResult ?: return@setOnLongClickListener false
+            when (hit.type) {
+                WebView.HitTestResult.IMAGE_TYPE -> {
+                    val imgUrl = hit.extra?.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+                        ?: return@setOnLongClickListener false
+                    viewModel.showWebContextMenu(linkUrl = null, linkText = null, imageUrl = imgUrl)
+                    true
+                }
+                WebView.HitTestResult.SRC_ANCHOR_TYPE,
+                WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE -> {
+                    val handler = Handler(Looper.getMainLooper()) { msg ->
+                        val linkUrl = msg.data.getString("url")?.takeIf { it.isNotBlank() } ?: hit.extra
+                        val imgUrl = msg.data.getString("src")?.takeIf {
+                            it.startsWith("http://") || it.startsWith("https://")
+                        }
+                        val titleFallback = msg.data.getString("title")?.takeIf { it.isNotBlank() }
+                        if (!linkUrl.isNullOrBlank()) {
+                            val js = """
+                                (function(){
+                                  try {
+                                    var target = ${org.json.JSONObject.quote(linkUrl)};
+                                    var els = document.querySelectorAll('a[href]');
+                                    for (var i = 0; i < els.length; i++) {
+                                      if (els[i].href === target) {
+                                        var txt = (els[i].innerText || els[i].textContent || '').trim();
+                                        if (txt) return txt;
+                                      }
+                                    }
+                                    var ae = document.activeElement;
+                                    if (ae && ae.innerText) return ae.innerText.trim();
+                                  } catch(e){}
+                                  return '';
+                                })();
+                            """.trimIndent()
+                            wv.evaluateJavascript(js) { rawJson ->
+                                val parsedText = runCatching {
+                                    org.json.JSONTokener(rawJson).nextValue()?.toString()?.trim()
+                                }.getOrNull()?.takeIf { it.isNotEmpty() && it != "null" }
+                                viewModel.showWebContextMenu(
+                                    linkUrl = viewModel.upgradeToHttpsIfEnabled(linkUrl),
+                                    linkText = parsedText ?: titleFallback,
+                                    imageUrl = imgUrl
+                                )
+                            }
+                        } else if (!imgUrl.isNullOrBlank()) {
+                            viewModel.showWebContextMenu(linkUrl = null, linkText = titleFallback, imageUrl = imgUrl)
+                        }
+                        true
+                    }
+                    wv.requestFocusNodeHref(handler.obtainMessage())
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
     webView.setDownloadListener(DownloadListener { url, _, _, _, _ ->
         val lower = url.lowercase(Locale.ROOT)
         if (lower.startsWith("http://") || lower.startsWith("https://")) {
@@ -369,11 +448,11 @@ fun createConfiguredWebView(
         }
     })
 
-    webView.loadUrl(if (tab.isHome) XOPENER_HOME_URL else tab.url)
+    webView.loadUrl(if (tab.isHome) XOPENER_HOME_URL else viewModel.upgradeToHttpsIfEnabled(tab.url))
     return webView
 }
 
-private fun injectCosmeticFilterIfNeeded(
+private fun injectPageEnhancements(
     view: WebView?,
     url: String?,
     pageHost: String?,
@@ -383,9 +462,17 @@ private fun injectCosmeticFilterIfNeeded(
     if (view == null || url == null || isHome) return
     if (url.startsWith(XOPENER_ORIGIN)) return
     val settings = viewModel.adBlocker.settings
-    if (!settings.enabled || !settings.cosmeticEnabled) return
-    if (pageHost != null && settings.whitelistedHosts.contains(pageHost)) return
-    view.evaluateJavascript(AdBlockerEngine.COSMETIC_FILTER_JS, null)
+    val isWhitelisted = pageHost != null && settings.whitelistedHosts.contains(pageHost)
+
+    if (settings.enabled && settings.cosmeticEnabled && !isWhitelisted) {
+        view.evaluateJavascript(AdBlockerEngine.COSMETIC_FILTER_JS, null)
+    }
+    if (settings.enabled && settings.popupBlockEnabled && !isWhitelisted) {
+        view.evaluateJavascript(AdBlockerEngine.POPUP_GUARD_JS, null)
+    }
+    if (viewModel.bypassCopyRestrictions.value) {
+        view.evaluateJavascript(AdBlockerEngine.BYPASS_COPY_RESTRICTIONS_JS, null)
+    }
 }
 
 fun setWebViewDesktopMode(webView: WebView, enabled: Boolean) {

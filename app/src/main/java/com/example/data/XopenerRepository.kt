@@ -11,7 +11,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import com.example.adblock.AdBlockerEngine
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.nio.charset.StandardCharsets
 
 class XopenerRepository(context: Context) {
@@ -28,8 +31,19 @@ class XopenerRepository(context: Context) {
     private val _darkMode = MutableStateFlow(prefs.getBoolean(KEY_DARK_MODE, true))
     val darkMode: StateFlow<Boolean> = _darkMode.asStateFlow()
 
+    private val _alwaysHttps = MutableStateFlow(prefs.getBoolean(KEY_ALWAYS_HTTPS, true))
+    val alwaysHttps: StateFlow<Boolean> = _alwaysHttps.asStateFlow()
+
+    private val _bypassCopyRestrictions = MutableStateFlow(prefs.getBoolean(KEY_BYPASS_COPY, true))
+    val bypassCopyRestrictions: StateFlow<Boolean> = _bypassCopyRestrictions.asStateFlow()
+
     private val _adBlockSettings = MutableStateFlow(loadAdBlockSettings())
     val adBlockSettings: StateFlow<AdBlockSettings> = _adBlockSettings.asStateFlow()
+
+    private val providersDir = File(appContext.filesDir, "adblock_providers").apply { mkdirs() }
+
+    private val _adBlockProviders = MutableStateFlow(loadProviders())
+    val adBlockProviders: StateFlow<List<AdBlockProvider>> = _adBlockProviders.asStateFlow()
 
     private val _history = MutableStateFlow(loadHistory())
     val history: StateFlow<List<HistoryEntry>> = _history.asStateFlow()
@@ -54,6 +68,168 @@ class XopenerRepository(context: Context) {
     fun setDarkMode(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_DARK_MODE, enabled).apply()
         _darkMode.value = enabled
+    }
+
+    fun setAlwaysHttps(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_ALWAYS_HTTPS, enabled).apply()
+        _alwaysHttps.value = enabled
+    }
+
+    fun setBypassCopyRestrictions(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_BYPASS_COPY, enabled).apply()
+        _bypassCopyRestrictions.value = enabled
+    }
+
+    // ---------- AD BLOCK FILTER PROVIDERS ----------
+    private fun loadProviders(): List<AdBlockProvider> {
+        val raw = prefs.getString(KEY_ADBLOCK_PROVIDERS, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val id = o.optString("id").takeIf { it.isNotBlank() } ?: continue
+                    val url = o.optString("url").takeIf { it.isNotBlank() } ?: continue
+                    add(
+                        AdBlockProvider(
+                            id = id,
+                            name = o.optString("name", url).ifBlank { url },
+                            url = url,
+                            enabled = o.optBoolean("enabled", true),
+                            domainCount = o.optInt("domainCount", 0),
+                            lastUpdatedAt = o.optLong("lastUpdatedAt", 0L),
+                            isBuiltIn = false
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun saveProviders(list: List<AdBlockProvider>) {
+        val arr = JSONArray()
+        list.forEach { p ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", p.id)
+                    put("name", p.name)
+                    put("url", p.url)
+                    put("enabled", p.enabled)
+                    put("domainCount", p.domainCount)
+                    put("lastUpdatedAt", p.lastUpdatedAt)
+                }
+            )
+        }
+        prefs.edit().putString(KEY_ADBLOCK_PROVIDERS, arr.toString()).apply()
+    }
+
+    fun loadMergedCustomBlockedDomains(): Set<String> {
+        val merged = HashSet<String>()
+        _adBlockProviders.value.filter { it.enabled }.forEach { provider ->
+            val file = File(providersDir, "${provider.id}.txt")
+            if (file.exists()) {
+                runCatching {
+                    file.useLines(StandardCharsets.UTF_8) { lines ->
+                        lines.forEach { line ->
+                            val d = line.trim()
+                            if (d.isNotEmpty()) merged.add(d)
+                        }
+                    }
+                }
+            }
+        }
+        return merged
+    }
+
+    suspend fun addOrRefreshAdBlockProvider(
+        rawUrl: String,
+        customName: String? = null,
+        existingId: String? = null
+    ): Result<AdBlockProvider> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanUrl = rawUrl.trim().let {
+                if (it.startsWith("http://", ignoreCase = true) || it.startsWith("https://", ignoreCase = true)) it
+                else "https://$it"
+            }
+            val uri = Uri.parse(cleanUrl)
+            val scheme = uri.scheme?.lowercase().orEmpty()
+            if (scheme != "http" && scheme != "https") {
+                error("Geçerli bir http/https liste adresi girin")
+            }
+
+            val conn = (URL(cleanUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 10_000
+                readTimeout = 15_000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", "Mozilla/5.0 XopenerBrowser")
+            }
+            val text = try {
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    error("HTTP $code")
+                }
+                conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { reader ->
+                    val sb = StringBuilder()
+                    val buf = CharArray(8192)
+                    val maxChars = 6 * 1024 * 1024
+                    while (sb.length < maxChars) {
+                        val read = reader.read(buf)
+                        if (read <= 0) break
+                        sb.append(buf, 0, read)
+                    }
+                    sb.toString()
+                }
+            } finally {
+                conn.disconnect()
+            }
+
+            val domains = AdBlockerEngine.parseFilterList(text)
+            if (domains.isEmpty()) {
+                error("Listede geçerli alan adı bulunamadı")
+            }
+
+            val id = existingId ?: java.util.UUID.randomUUID().toString()
+            val derivedName = customName?.trim()?.takeIf { it.isNotEmpty() }
+                ?: uri.host?.removePrefix("www.") ?: "Özel Liste"
+            val outFile = File(providersDir, "$id.txt")
+            outFile.writeText(domains.joinToString("\n"), StandardCharsets.UTF_8)
+
+            val updatedProvider = AdBlockProvider(
+                id = id,
+                name = derivedName,
+                url = cleanUrl,
+                enabled = true,
+                domainCount = domains.size,
+                lastUpdatedAt = System.currentTimeMillis(),
+                isBuiltIn = false
+            )
+            val nextList = _adBlockProviders.value.toMutableList()
+            val idx = nextList.indexOfFirst { it.id == id || it.url.equals(cleanUrl, ignoreCase = true) }
+            if (idx >= 0) {
+                nextList[idx] = updatedProvider
+            } else {
+                nextList.add(updatedProvider)
+            }
+            _adBlockProviders.value = nextList
+            saveProviders(nextList)
+            updatedProvider
+        }
+    }
+
+    fun toggleAdBlockProvider(id: String, enabled: Boolean) {
+        val next = _adBlockProviders.value.map {
+            if (it.id == id) it.copy(enabled = enabled) else it
+        }
+        _adBlockProviders.value = next
+        saveProviders(next)
+    }
+
+    fun removeAdBlockProvider(id: String) {
+        runCatching { File(providersDir, "$id.txt").delete() }
+        val next = _adBlockProviders.value.filterNot { it.id == id }
+        _adBlockProviders.value = next
+        saveProviders(next)
     }
 
     fun updateAdBlockSettings(settings: AdBlockSettings) {
@@ -515,10 +691,13 @@ class XopenerRepository(context: Context) {
         private const val KEY_FILE_NAME = "linked_txt_name"
         private const val KEY_ENCRYPTED = "txt_encrypted"
         private const val KEY_DARK_MODE = "dark_mode_enabled"
+        private const val KEY_ALWAYS_HTTPS = "always_https_enabled"
+        private const val KEY_BYPASS_COPY = "bypass_copy_restrictions"
         private const val KEY_ADBLOCK_ENABLED = "adblock_enabled"
         private const val KEY_ADBLOCK_COSMETIC = "adblock_cosmetic"
         private const val KEY_ADBLOCK_POPUP = "adblock_popup"
         private const val KEY_ADBLOCK_WHITELIST = "adblock_whitelist"
+        private const val KEY_ADBLOCK_PROVIDERS = "adblock_providers_json"
         private const val KEY_TOTAL_BLOCKED = "adblock_total_blocked"
         private const val KEY_HISTORY_JSON = "browsing_history_json"
         private const val MAX_HISTORY_ITEMS = 200

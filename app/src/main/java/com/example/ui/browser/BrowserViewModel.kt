@@ -8,6 +8,7 @@ import android.webkit.WebView
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.adblock.AdBlockerEngine
+import com.example.data.AdBlockProvider
 import com.example.data.AdBlockSettings
 import com.example.data.AdBlockStats
 import com.example.data.BrowserTab
@@ -15,6 +16,7 @@ import com.example.data.CustomHtmlInfo
 import com.example.data.HistoryEntry
 import com.example.data.HtmlBridgeMapping
 import com.example.data.SyncInfo
+import com.example.data.WebContextMenuState
 import com.example.data.XOPENER_HOME_URL
 import com.example.data.XOPENER_ORIGIN
 import com.example.data.XopenerDocument
@@ -93,7 +95,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     val bridgeMapping: StateFlow<HtmlBridgeMapping> = htmlManager.bridgeMapping
     val history: StateFlow<List<HistoryEntry>> = repository.history
     val darkMode: StateFlow<Boolean> = repository.darkMode
+    val alwaysHttps: StateFlow<Boolean> = repository.alwaysHttps
+    val bypassCopyRestrictions: StateFlow<Boolean> = repository.bypassCopyRestrictions
     val adBlockSettings: StateFlow<AdBlockSettings> = repository.adBlockSettings
+    val adBlockProviders: StateFlow<List<AdBlockProvider>> = repository.adBlockProviders
+
+    private val _providerLoading = MutableStateFlow(false)
+    val providerLoading: StateFlow<Boolean> = _providerLoading.asStateFlow()
 
     private val _adBlockStats = MutableStateFlow(
         AdBlockStats(totalBlockedCount = adBlocker.getTotalBlocked())
@@ -102,6 +110,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     private val _bookmarkSheet = MutableStateFlow<BookmarkDialogState?>(null)
     val bookmarkSheet: StateFlow<BookmarkDialogState?> = _bookmarkSheet.asStateFlow()
+
+    private val _contextMenuState = MutableStateFlow<WebContextMenuState?>(null)
+    val contextMenuState: StateFlow<WebContextMenuState?> = _contextMenuState.asStateFlow()
 
     private val _showAdBlockSheet = MutableStateFlow(false)
     val showAdBlockSheet: StateFlow<Boolean> = _showAdBlockSheet.asStateFlow()
@@ -118,6 +129,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val _showHistorySheet = MutableStateFlow(false)
     val showHistorySheet: StateFlow<Boolean> = _showHistorySheet.asStateFlow()
 
+    private val _showSettingsScreen = MutableStateFlow(false)
+    val showSettingsScreen: StateFlow<Boolean> = _showSettingsScreen.asStateFlow()
+
+    // Tracks previously active tabs so pressing Back returns to the prior site without closing the current tab
+    private val tabHistoryStack = ArrayDeque<String>()
+
     private val _events = MutableSharedFlow<BrowserUiEvent>(extraBufferCapacity = 32)
     val events: SharedFlow<BrowserUiEvent> = _events.asSharedFlow()
 
@@ -130,11 +147,32 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     init {
         adBlocker.settings = repository.adBlockSettings.value
+        adBlocker.customBlockedDomains = repository.loadMergedCustomBlockedDomains()
         viewModelScope.launch {
             repository.adBlockSettings.collect { settings ->
                 adBlocker.settings = settings
             }
         }
+    }
+
+    private fun switchActiveTab(targetId: String) {
+        val current = _activeTabId.value
+        if (current == targetId) return
+        tabHistoryStack.remove(current)
+        tabHistoryStack.remove(targetId)
+        tabHistoryStack.addLast(current)
+        while (tabHistoryStack.size > 30) {
+            tabHistoryStack.removeFirst()
+        }
+        _activeTabId.value = targetId
+    }
+
+    fun upgradeToHttpsIfEnabled(rawUrl: String): String {
+        val trimmed = rawUrl.trim()
+        if (repository.alwaysHttps.value && trimmed.startsWith("http://", ignoreCase = true)) {
+            return "https://" + trimmed.substring(7)
+        }
+        return trimmed
     }
 
     fun showMessage(message: String) {
@@ -199,18 +237,18 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         )
         _tabs.update { it + tab }
         assignFallbackTint(tab.id, tab.id)
-        _activeTabId.value = tab.id
+        switchActiveTab(tab.id)
         _showTabsSheet.value = false
     }
 
     fun openNewTab(rawUrl: String, makeActive: Boolean = true) {
-        val cleanUrl = rawUrl.trim()
+        val cleanUrl = upgradeToHttpsIfEnabled(rawUrl)
         if (cleanUrl.isEmpty()) return
         val lower = cleanUrl.lowercase(Locale.ROOT)
         if (!lower.startsWith("http://") && !lower.startsWith("https://")) return
 
         if (isHomeUrl(cleanUrl)) {
-            _activeTabId.value = HOME_TAB_ID
+            switchActiveTab(HOME_TAB_ID)
             return
         }
 
@@ -225,18 +263,23 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _tabs.update { it + tab }
         assignFallbackTint(tab.id, cleanUrl)
         if (makeActive) {
-            _activeTabId.value = tab.id
+            switchActiveTab(tab.id)
         }
     }
 
+    fun openGoogleImageSearch(imageUrl: String) {
+        val encoded = URLEncoder.encode(imageUrl.trim(), StandardCharsets.UTF_8.name())
+        openNewTab("https://lens.google.com/uploadbyurl?url=$encoded", makeActive = true)
+    }
+
     fun openHomeTab() {
-        _activeTabId.value = HOME_TAB_ID
+        switchActiveTab(HOME_TAB_ID)
         _showTabsSheet.value = false
     }
 
     fun selectTab(tabId: String) {
         if (_tabs.value.any { it.id == tabId }) {
-            _activeTabId.value = tabId
+            switchActiveTab(tabId)
         }
         _showTabsSheet.value = false
     }
@@ -244,12 +287,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun closeTab(tabId: String) {
         if (tabId == HOME_TAB_ID) return
         adBlocker.removeTab(tabId)
+        tabHistoryStack.remove(tabId)
         _tabFavicons.update { it - tabId }
         _tabTints.update { it - tabId }
         val remaining = _tabs.value.filterNot { it.id == tabId }
         _tabs.value = remaining
         if (_activeTabId.value == tabId) {
-            _activeTabId.value = remaining.lastOrNull()?.id ?: HOME_TAB_ID
+            var nextId: String? = null
+            while (tabHistoryStack.isNotEmpty() && nextId == null) {
+                val candidate = tabHistoryStack.removeLast()
+                if (remaining.any { it.id == candidate }) {
+                    nextId = candidate
+                }
+            }
+            _activeTabId.value = nextId ?: remaining.lastOrNull()?.id ?: HOME_TAB_ID
         }
     }
 
@@ -258,6 +309,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val toRemove = _tabs.value.filter { !it.isHome && it.id != current }
         toRemove.forEach {
             adBlocker.removeTab(it.id)
+            tabHistoryStack.remove(it.id)
         }
         val keepIds = _tabs.value.filter { it.isHome || it.id == current }.map { it.id }.toSet()
         _tabFavicons.update { map -> map.filterKeys { it in keepIds } }
@@ -421,12 +473,30 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
+    fun onPopupBlocked(tabId: String, blockedUrl: String) {
+        onRequestBlocked(tabId)
+        val host = runCatching { Uri.parse(blockedUrl).host?.removePrefix("www.") }.getOrNull() ?: "pop-up"
+        _events.tryEmit(BrowserUiEvent.ShowMessage("Pop-up engellendi: $host"))
+    }
+
     fun triggerBack() {
         val active = getActiveTab()
         if (active.canGoBack) {
             _events.tryEmit(BrowserUiEvent.GoBackTab(active.id))
-        } else if (!active.isHome) {
-            closeTab(active.id)
+            return
+        }
+        // NEVER close the current tab on Back — switch back to the previously active tab instead!
+        val currentTabs = _tabs.value
+        var previousId: String? = null
+        while (tabHistoryStack.isNotEmpty() && previousId == null) {
+            val candidate = tabHistoryStack.removeLast()
+            if (candidate != active.id && currentTabs.any { it.id == candidate }) {
+                previousId = candidate
+            }
+        }
+        when {
+            previousId != null -> _activeTabId.value = previousId
+            !active.isHome -> _activeTabId.value = HOME_TAB_ID
         }
     }
 
@@ -459,6 +529,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun toggleDarkMode() {
         repository.setDarkMode(!repository.darkMode.value)
+    }
+
+    fun setAlwaysHttps(enabled: Boolean) {
+        repository.setAlwaysHttps(enabled)
+    }
+
+    fun setBypassCopyRestrictions(enabled: Boolean) {
+        repository.setBypassCopyRestrictions(enabled)
+        reloadActiveIfWeb()
     }
 
     fun clearCache() {
@@ -565,6 +644,65 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun setShowHistorySheet(show: Boolean) {
         _showHistorySheet.value = show
+    }
+
+    fun setShowSettingsScreen(show: Boolean) {
+        _showSettingsScreen.value = show
+    }
+
+    fun showWebContextMenu(linkUrl: String?, linkText: String?, imageUrl: String?) {
+        if (linkUrl.isNullOrBlank() && imageUrl.isNullOrBlank()) return
+        _contextMenuState.value = WebContextMenuState(
+            linkUrl = linkUrl?.takeIf { it.isNotBlank() },
+            linkText = linkText?.trim()?.takeIf { it.isNotBlank() },
+            imageUrl = imageUrl?.takeIf { it.isNotBlank() }
+        )
+    }
+
+    fun dismissWebContextMenu() {
+        _contextMenuState.value = null
+    }
+
+    // ---------- AD BLOCK PROVIDERS ----------
+    fun addAdBlockProvider(url: String, customName: String) {
+        viewModelScope.launch {
+            _providerLoading.value = true
+            repository.addOrRefreshAdBlockProvider(url, customName)
+                .onSuccess { p ->
+                    adBlocker.customBlockedDomains = repository.loadMergedCustomBlockedDomains()
+                    _events.tryEmit(BrowserUiEvent.ShowMessage("Sağlayıcı eklendi: ${p.name} (${p.domainCount} alan adı)"))
+                }
+                .onFailure { err ->
+                    _events.tryEmit(BrowserUiEvent.ShowMessage("Liste indirilemedi: ${err.localizedMessage ?: "hata"}"))
+                }
+            _providerLoading.value = false
+        }
+    }
+
+    fun refreshAdBlockProvider(provider: AdBlockProvider) {
+        viewModelScope.launch {
+            _providerLoading.value = true
+            repository.addOrRefreshAdBlockProvider(provider.url, provider.name, existingId = provider.id)
+                .onSuccess { p ->
+                    adBlocker.customBlockedDomains = repository.loadMergedCustomBlockedDomains()
+                    _events.tryEmit(BrowserUiEvent.ShowMessage("Güncellendi: ${p.name} (${p.domainCount} alan adı)"))
+                }
+                .onFailure { err ->
+                    _events.tryEmit(BrowserUiEvent.ShowMessage("Güncellenemedi: ${err.localizedMessage ?: "hata"}"))
+                }
+            _providerLoading.value = false
+        }
+    }
+
+    fun toggleAdBlockProvider(id: String, enabled: Boolean) {
+        repository.toggleAdBlockProvider(id, enabled)
+        adBlocker.customBlockedDomains = repository.loadMergedCustomBlockedDomains()
+    }
+
+    fun removeAdBlockProvider(id: String) {
+        repository.removeAdBlockProvider(id)
+        adBlocker.customBlockedDomains = repository.loadMergedCustomBlockedDomains()
+        _events.tryEmit(BrowserUiEvent.ShowMessage("Sağlayıcı kaldırıldı"))
     }
 
     // ---------- CUSTOM HTML UPDATES ----------
@@ -806,9 +944,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (trimmed.equals("xopener", ignoreCase = true) || trimmed.startsWith(XOPENER_ORIGIN)) {
             return XOPENER_HOME_URL
         }
-        if (trimmed.startsWith("http://", ignoreCase = true) ||
-            trimmed.startsWith("https://", ignoreCase = true)
-        ) {
+        if (trimmed.startsWith("http://", ignoreCase = true)) {
+            return upgradeToHttpsIfEnabled(trimmed)
+        }
+        if (trimmed.startsWith("https://", ignoreCase = true)) {
             return trimmed
         }
         val looksLikeHost = !trimmed.contains(' ') &&
