@@ -1,0 +1,526 @@
+package com.example.data
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.OpenableColumns
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.nio.charset.StandardCharsets
+
+class XopenerRepository(context: Context) {
+    private val appContext = context.applicationContext
+    private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val internalFile = File(appContext.filesDir, INTERNAL_FILE_NAME)
+
+    private val _document = MutableStateFlow(XopenerDocument())
+    val document: StateFlow<XopenerDocument> = _document.asStateFlow()
+
+    private val _syncInfo = MutableStateFlow(SyncInfo())
+    val syncInfo: StateFlow<SyncInfo> = _syncInfo.asStateFlow()
+
+    private val _darkMode = MutableStateFlow(prefs.getBoolean(KEY_DARK_MODE, true))
+    val darkMode: StateFlow<Boolean> = _darkMode.asStateFlow()
+
+    private val _adBlockSettings = MutableStateFlow(loadAdBlockSettings())
+    val adBlockSettings: StateFlow<AdBlockSettings> = _adBlockSettings.asStateFlow()
+
+    private val _history = MutableStateFlow(loadHistory())
+    val history: StateFlow<List<HistoryEntry>> = _history.asStateFlow()
+
+    @Volatile
+    private var lastRawPlainText: String = ""
+
+    init {
+        loadInitialFromDisk()
+    }
+
+    private fun loadAdBlockSettings(): AdBlockSettings {
+        val whitelist = prefs.getStringSet(KEY_ADBLOCK_WHITELIST, emptySet())?.toSet() ?: emptySet()
+        return AdBlockSettings(
+            enabled = prefs.getBoolean(KEY_ADBLOCK_ENABLED, true),
+            cosmeticEnabled = prefs.getBoolean(KEY_ADBLOCK_COSMETIC, true),
+            popupBlockEnabled = prefs.getBoolean(KEY_ADBLOCK_POPUP, true),
+            whitelistedHosts = whitelist
+        )
+    }
+
+    fun setDarkMode(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_DARK_MODE, enabled).apply()
+        _darkMode.value = enabled
+    }
+
+    fun updateAdBlockSettings(settings: AdBlockSettings) {
+        prefs.edit()
+            .putBoolean(KEY_ADBLOCK_ENABLED, settings.enabled)
+            .putBoolean(KEY_ADBLOCK_COSMETIC, settings.cosmeticEnabled)
+            .putBoolean(KEY_ADBLOCK_POPUP, settings.popupBlockEnabled)
+            .putStringSet(KEY_ADBLOCK_WHITELIST, settings.whitelistedHosts)
+            .apply()
+        _adBlockSettings.value = settings
+    }
+
+    fun getTotalBlockedPersisted(): Long = prefs.getLong(KEY_TOTAL_BLOCKED, 0L)
+
+    fun saveTotalBlockedPersisted(value: Long) {
+        prefs.edit().putLong(KEY_TOTAL_BLOCKED, value).apply()
+    }
+
+    // ---------- BROWSING HISTORY ----------
+    fun recordHistoryVisit(rawUrl: String, rawTitle: String?) {
+        val url = rawUrl.trim()
+        if (url.isEmpty()) return
+        val lower = url.lowercase()
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return
+        if (url.startsWith(XOPENER_ORIGIN)) return
+
+        val fallbackTitle = runCatching { Uri.parse(url).host?.removePrefix("www.") }.getOrNull() ?: url
+        val title = rawTitle?.trim()?.ifBlank { fallbackTitle } ?: fallbackTitle
+        val now = System.currentTimeMillis()
+        val current = _history.value.toMutableList()
+        current.removeAll { it.url == url }
+        current.add(0, HistoryEntry(title = title, url = url, visitedAt = now))
+        val trimmed = if (current.size > MAX_HISTORY_ITEMS) current.take(MAX_HISTORY_ITEMS) else current
+        _history.value = trimmed
+        saveHistory(trimmed)
+    }
+
+    fun deleteHistoryEntry(id: String) {
+        val updated = _history.value.filterNot { it.id == id }
+        _history.value = updated
+        saveHistory(updated)
+    }
+
+    fun clearHistory() {
+        _history.value = emptyList()
+        prefs.edit().remove(KEY_HISTORY_JSON).apply()
+    }
+
+    private fun loadHistory(): List<HistoryEntry> {
+        val raw = prefs.getString(KEY_HISTORY_JSON, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val url = o.optString("url").takeIf { it.isNotBlank() } ?: continue
+                    add(
+                        HistoryEntry(
+                            id = o.optString("id").ifBlank { java.util.UUID.randomUUID().toString() },
+                            title = o.optString("title", url).ifBlank { url },
+                            url = url,
+                            visitedAt = o.optLong("visitedAt", 0L)
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun saveHistory(entries: List<HistoryEntry>) {
+        val arr = JSONArray()
+        entries.forEach { e ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", e.id)
+                    put("title", e.title)
+                    put("url", e.url)
+                    put("visitedAt", e.visitedAt)
+                }
+            )
+        }
+        prefs.edit().putString(KEY_HISTORY_JSON, arr.toString()).apply()
+    }
+
+    fun getCurrentPlainText(): String {
+        return lastRawPlainText.ifEmpty { XopenerTxtCodec.serialize(_document.value) }
+    }
+
+    private fun loadInitialFromDisk() {
+        val savedUriStr = prefs.getString(KEY_LINKED_URI, null)
+        val savedEnc = prefs.getBoolean(KEY_ENCRYPTED, false)
+        val savedFileName = prefs.getString(KEY_FILE_NAME, INTERNAL_FILE_NAME) ?: INTERNAL_FILE_NAME
+
+        if (!savedUriStr.isNullOrBlank()) {
+            val uri = Uri.parse(savedUriStr)
+            val content = readTextFromUri(uri)
+            if (content != null) {
+                val decoded = XopenerCrypto.decodeIfNeeded(content)
+                if (decoded != null) {
+                    val encFlag = decoded.wasEncrypted || savedEnc
+                    if (decoded.wasEncrypted && !savedEnc) {
+                        prefs.edit().putBoolean(KEY_ENCRYPTED, true).apply()
+                    }
+                    applyLoadedPlainText(
+                        plainText = decoded.plainText,
+                        linkedUri = savedUriStr,
+                        fileName = resolveDisplayName(uri) ?: savedFileName,
+                        isExternal = true,
+                        isEncrypted = encFlag,
+                        syncOk = true
+                    )
+                    writeInternalBackup(decoded.plainText)
+                    return
+                }
+            }
+        }
+
+        // Fallback to internal file
+        val fallbackRaw = if (internalFile.exists()) {
+            runCatching { internalFile.readText(StandardCharsets.UTF_8) }.getOrDefault("")
+        } else ""
+        val decoded = XopenerCrypto.decodeIfNeeded(fallbackRaw)
+        val plain = decoded?.plainText ?: ""
+        applyLoadedPlainText(
+            plainText = plain,
+            linkedUri = savedUriStr,
+            fileName = if (savedUriStr != null) savedFileName else INTERNAL_FILE_NAME,
+            isExternal = savedUriStr != null,
+            isEncrypted = savedEnc || (decoded?.wasEncrypted == true),
+            syncOk = savedUriStr == null
+        )
+    }
+
+    private fun applyLoadedPlainText(
+        plainText: String,
+        linkedUri: String?,
+        fileName: String,
+        isExternal: Boolean,
+        isEncrypted: Boolean,
+        syncOk: Boolean
+    ) {
+        lastRawPlainText = plainText
+        val parsed = XopenerTxtCodec.parse(plainText)
+        _document.value = parsed
+        _syncInfo.value = SyncInfo(
+            linkedUri = linkedUri,
+            fileName = fileName,
+            isExternalLinked = isExternal,
+            isEncrypted = isEncrypted,
+            lastSyncedAt = if (syncOk) System.currentTimeMillis() else _syncInfo.value.lastSyncedAt,
+            linkCount = parsed.links.size,
+            catalogCount = parsed.catalogs.size,
+            syncOk = syncOk
+        )
+    }
+
+    suspend fun linkAndLoadExternalFile(uri: Uri): Result<SyncInfo> = withContext(Dispatchers.IO) {
+        runCatching {
+            takePersistablePermission(uri)
+            val raw = readTextFromUri(uri) ?: error("Dosya okunamadı")
+            val decoded = XopenerCrypto.decodeIfNeeded(raw)
+                ?: error("Şifreli dosya çözülemedi")
+            val name = resolveDisplayName(uri) ?: "links.txt"
+            prefs.edit()
+                .putString(KEY_LINKED_URI, uri.toString())
+                .putString(KEY_FILE_NAME, name)
+                .putBoolean(KEY_ENCRYPTED, decoded.wasEncrypted || _syncInfo.value.isEncrypted)
+                .apply()
+
+            writeInternalBackup(decoded.plainText)
+            applyLoadedPlainText(
+                plainText = decoded.plainText,
+                linkedUri = uri.toString(),
+                fileName = name,
+                isExternal = true,
+                isEncrypted = decoded.wasEncrypted,
+                syncOk = true
+            )
+            _syncInfo.value
+        }
+    }
+
+    suspend fun createAndLinkExternalFile(
+        uri: Uri,
+        initialPlainText: String? = null,
+        encrypted: Boolean = _syncInfo.value.isEncrypted
+    ): Result<SyncInfo> = withContext(Dispatchers.IO) {
+        runCatching {
+            takePersistablePermission(uri)
+            val plain = initialPlainText ?: getCurrentPlainText()
+            val payload = if (encrypted) XopenerCrypto.encrypt(plain) else plain
+            writeTextToUri(uri, payload)
+            val name = resolveDisplayName(uri) ?: "links.txt"
+            prefs.edit()
+                .putString(KEY_LINKED_URI, uri.toString())
+                .putString(KEY_FILE_NAME, name)
+                .putBoolean(KEY_ENCRYPTED, encrypted)
+                .apply()
+            writeInternalBackup(plain)
+            applyLoadedPlainText(
+                plainText = plain,
+                linkedUri = uri.toString(),
+                fileName = name,
+                isExternal = true,
+                isEncrypted = encrypted,
+                syncOk = true
+            )
+            _syncInfo.value
+        }
+    }
+
+    suspend fun saveCopyToUri(uri: Uri, plainText: String, encrypted: Boolean): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val payload = if (encrypted) XopenerCrypto.encrypt(plainText) else plainText
+                writeTextToUri(uri, payload)
+            }
+        }
+
+    fun disconnectExternalFile() {
+        val prev = prefs.getString(KEY_LINKED_URI, null)
+        if (!prev.isNullOrBlank()) {
+            runCatching {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                appContext.contentResolver.releasePersistableUriPermission(Uri.parse(prev), flags)
+            }
+        }
+        prefs.edit()
+            .remove(KEY_LINKED_URI)
+            .putString(KEY_FILE_NAME, INTERNAL_FILE_NAME)
+            .apply()
+        val parsed = _document.value
+        _syncInfo.value = _syncInfo.value.copy(
+            linkedUri = null,
+            fileName = INTERNAL_FILE_NAME,
+            isExternalLinked = false,
+            linkCount = parsed.links.size,
+            catalogCount = parsed.catalogs.size,
+            syncOk = true
+        )
+    }
+
+    suspend fun refreshFromExternalFile(): Result<SyncInfo> = withContext(Dispatchers.IO) {
+        val uriStr = prefs.getString(KEY_LINKED_URI, null)
+            ?: return@withContext Result.success(_syncInfo.value)
+        runCatching {
+            val uri = Uri.parse(uriStr)
+            val raw = readTextFromUri(uri) ?: error("Dosya okunamadı")
+            val decoded = XopenerCrypto.decodeIfNeeded(raw)
+                ?: error("Şifreli dosya çözülemedi")
+            writeInternalBackup(decoded.plainText)
+            applyLoadedPlainText(
+                plainText = decoded.plainText,
+                linkedUri = uriStr,
+                fileName = resolveDisplayName(uri) ?: _syncInfo.value.fileName,
+                isExternal = true,
+                isEncrypted = decoded.wasEncrypted,
+                syncOk = true
+            )
+            _syncInfo.value
+        }
+    }
+
+    suspend fun setEncryptionEnabled(enabled: Boolean): Result<SyncInfo> = withContext(Dispatchers.IO) {
+        prefs.edit().putBoolean(KEY_ENCRYPTED, enabled).apply()
+        persistPlainText(getCurrentPlainText(), forceEncrypted = enabled)
+    }
+
+    suspend fun syncFromXopenerHtml(plainText: String, encrypted: Boolean): Result<SyncInfo> =
+        withContext(Dispatchers.IO) {
+            prefs.edit().putBoolean(KEY_ENCRYPTED, encrypted).apply()
+            persistPlainText(plainText, forceEncrypted = encrypted)
+        }
+
+    fun updateInMemoryFromXopenerHtml(plainText: String, encrypted: Boolean) {
+        lastRawPlainText = plainText
+        val parsed = XopenerTxtCodec.parse(plainText)
+        _document.value = parsed
+        writeInternalBackup(plainText)
+        prefs.edit().putBoolean(KEY_ENCRYPTED, encrypted).apply()
+        val uriStr = prefs.getString(KEY_LINKED_URI, null)
+        var ok = true
+        if (!uriStr.isNullOrBlank()) {
+            ok = runCatching {
+                val payload = if (encrypted) XopenerCrypto.encrypt(plainText) else plainText
+                writeTextToUri(Uri.parse(uriStr), payload)
+            }.isSuccess
+        }
+        _syncInfo.value = _syncInfo.value.copy(
+            isEncrypted = encrypted,
+            lastSyncedAt = if (ok) System.currentTimeMillis() else _syncInfo.value.lastSyncedAt,
+            linkCount = parsed.links.size,
+            catalogCount = parsed.catalogs.size,
+            syncOk = ok
+        )
+    }
+
+    suspend fun addOrUpdateBookmark(
+        name: String,
+        url: String,
+        catalogId: String?,
+        site: String?,
+        previousUrl: String? = null
+    ): Result<SyncInfo> = withContext(Dispatchers.IO) {
+        val current = _document.value
+        val normalizedUrl = XopenerTxtCodec.ensureScheme(url)
+        val compareNew = XopenerTxtCodec.normalizeUrlForCompare(normalizedUrl)
+        val comparePrev = previousUrl?.let { XopenerTxtCodec.normalizeUrlForCompare(it) }
+
+        val updatedCatalogs = current.catalogs.toMutableList()
+        if (!catalogId.isNullOrBlank() && updatedCatalogs.none { it.id == catalogId }) {
+            updatedCatalogs.add(XopenerCatalog(catalogId, "Katalog $catalogId"))
+        }
+
+        val updatedLinks = current.links.toMutableList()
+        val newEntry = XopenerLink(
+            name = name.trim().ifEmpty { normalizedUrl },
+            url = normalizedUrl,
+            catalogId = catalogId?.trim()?.ifEmpty { null },
+            site = site?.trim()?.ifEmpty { null }
+        )
+
+        val matchIndex = updatedLinks.indexOfFirst {
+            val norm = XopenerTxtCodec.normalizeUrlForCompare(it.url)
+            norm == compareNew || (comparePrev != null && norm == comparePrev)
+        }
+        if (matchIndex >= 0) {
+            updatedLinks[matchIndex] = newEntry
+        } else {
+            // Prepend to match xopener.html's quick-add unshift() behavior
+            updatedLinks.add(0, newEntry)
+        }
+
+        val updatedDoc = current.copy(catalogs = updatedCatalogs, links = updatedLinks)
+        persistPlainText(XopenerTxtCodec.serialize(updatedDoc), _syncInfo.value.isEncrypted)
+    }
+
+    suspend fun deleteBookmark(url: String): Result<SyncInfo> = withContext(Dispatchers.IO) {
+        val current = _document.value
+        val target = XopenerTxtCodec.normalizeUrlForCompare(url)
+        val updatedLinks = current.links.filterNot {
+            XopenerTxtCodec.normalizeUrlForCompare(it.url) == target
+        }
+        val updatedDoc = current.copy(links = updatedLinks)
+        persistPlainText(XopenerTxtCodec.serialize(updatedDoc), _syncInfo.value.isEncrypted)
+    }
+
+    suspend fun createCatalog(id: String, name: String): Result<XopenerCatalog> =
+        withContext(Dispatchers.IO) {
+            val cleanId = id.trim()
+            val cleanName = name.trim()
+            if (cleanId.isEmpty() || cleanName.isEmpty()) {
+                return@withContext Result.failure(IllegalArgumentException("Kimlik ve katalog adı gerekli"))
+            }
+            val current = _document.value
+            if (current.catalogs.any { it.id == cleanId }) {
+                return@withContext Result.failure(IllegalArgumentException("Bu kimlikte bir katalog zaten var"))
+            }
+            val catalog = XopenerCatalog(cleanId, cleanName)
+            val updatedDoc = current.copy(catalogs = current.catalogs + catalog)
+            persistPlainText(XopenerTxtCodec.serialize(updatedDoc), _syncInfo.value.isEncrypted)
+                .map { catalog }
+        }
+
+    fun findBookmark(url: String): XopenerLink? {
+        val target = XopenerTxtCodec.normalizeUrlForCompare(url)
+        return _document.value.links.firstOrNull {
+            XopenerTxtCodec.normalizeUrlForCompare(it.url) == target
+        }
+    }
+
+    private fun persistPlainText(plainText: String, forceEncrypted: Boolean): Result<SyncInfo> {
+        lastRawPlainText = plainText
+        val parsed = XopenerTxtCodec.parse(plainText)
+        _document.value = parsed
+        writeInternalBackup(plainText)
+
+        val uriStr = prefs.getString(KEY_LINKED_URI, null)
+        return if (!uriStr.isNullOrBlank()) {
+            runCatching {
+                val payload = if (forceEncrypted) XopenerCrypto.encrypt(plainText) else plainText
+                writeTextToUri(Uri.parse(uriStr), payload)
+                val info = _syncInfo.value.copy(
+                    isEncrypted = forceEncrypted,
+                    lastSyncedAt = System.currentTimeMillis(),
+                    linkCount = parsed.links.size,
+                    catalogCount = parsed.catalogs.size,
+                    syncOk = true
+                )
+                _syncInfo.value = info
+                info
+            }.onFailure {
+                _syncInfo.value = _syncInfo.value.copy(
+                    isEncrypted = forceEncrypted,
+                    linkCount = parsed.links.size,
+                    catalogCount = parsed.catalogs.size,
+                    syncOk = false
+                )
+            }
+        } else {
+            val info = _syncInfo.value.copy(
+                isEncrypted = forceEncrypted,
+                lastSyncedAt = System.currentTimeMillis(),
+                linkCount = parsed.links.size,
+                catalogCount = parsed.catalogs.size,
+                syncOk = true
+            )
+            _syncInfo.value = info
+            Result.success(info)
+        }
+    }
+
+    private fun writeInternalBackup(plainText: String) {
+        runCatching {
+            internalFile.writeText(plainText, StandardCharsets.UTF_8)
+        }
+    }
+
+    private fun readTextFromUri(uri: Uri): String? {
+        return runCatching {
+            appContext.contentResolver.openInputStream(uri)?.use { stream ->
+                stream.bufferedReader(StandardCharsets.UTF_8).readText()
+            }
+        }.getOrNull()
+    }
+
+    private fun writeTextToUri(uri: Uri, content: String) {
+        val resolver = appContext.contentResolver
+        val bytes = content.toByteArray(StandardCharsets.UTF_8)
+        val stream = runCatching { resolver.openOutputStream(uri, "wt") }.getOrNull()
+            ?: resolver.openOutputStream(uri, "w")
+            ?: error("Dosya akışı açılamadı")
+        stream.use { out ->
+            out.write(bytes)
+            out.flush()
+        }
+    }
+
+    private fun takePersistablePermission(uri: Uri) {
+        runCatching {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            appContext.contentResolver.takePersistableUriPermission(uri, flags)
+        }
+    }
+
+    private fun resolveDisplayName(uri: Uri): String? {
+        return runCatching {
+            appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { cursor ->
+                    if (cursor.moveToFirst()) cursor.getString(0) else null
+                }
+        }.getOrNull()
+    }
+
+    companion object {
+        private const val PREFS_NAME = "xopener_browser_prefs"
+        private const val INTERNAL_FILE_NAME = "xopener_links.txt"
+        private const val KEY_LINKED_URI = "linked_txt_uri"
+        private const val KEY_FILE_NAME = "linked_txt_name"
+        private const val KEY_ENCRYPTED = "txt_encrypted"
+        private const val KEY_DARK_MODE = "dark_mode_enabled"
+        private const val KEY_ADBLOCK_ENABLED = "adblock_enabled"
+        private const val KEY_ADBLOCK_COSMETIC = "adblock_cosmetic"
+        private const val KEY_ADBLOCK_POPUP = "adblock_popup"
+        private const val KEY_ADBLOCK_WHITELIST = "adblock_whitelist"
+        private const val KEY_TOTAL_BLOCKED = "adblock_total_blocked"
+        private const val KEY_HISTORY_JSON = "browsing_history_json"
+        private const val MAX_HISTORY_ITEMS = 200
+    }
+}
