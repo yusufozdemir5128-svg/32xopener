@@ -113,6 +113,23 @@ class XopenerNativeBridge(
             }
         }
     }
+
+    @JavascriptInterface
+    fun clearMemory(): String {
+        if (!isTrustedOrigin()) return "denied"
+        viewModel.onXopenerClearMemory()
+        return "ok"
+    }
+}
+
+class XopenerAudioBridge(
+    private val viewModel: BrowserViewModel,
+    private val tabId: String
+) {
+    @JavascriptInterface
+    fun setPlaying(playing: Boolean) {
+        viewModel.onTabAudioStateChanged(tabId, playing)
+    }
 }
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -168,6 +185,9 @@ fun createConfiguredWebView(
     // SECURITY: Attach the Xopener native JS bridge ONLY on the dedicated local Home tab!
     if (tab.isHome) {
         webView.addJavascriptInterface(XopenerNativeBridge(webView, viewModel), "XopenerAndroid")
+    } else {
+        // Minimal non-privileged boolean callback for the tab audio-playing indicator
+        webView.addJavascriptInterface(XopenerAudioBridge(viewModel, tab.id), "XopenerAudio")
     }
 
     webView.webViewClient = object : WebViewClient() {
@@ -355,7 +375,12 @@ fun createConfiguredWebView(
                 }
                 val upgraded = viewModel.upgradeToHttpsIfEnabled(targetUrl)
                 if (upgraded.startsWith("http://") || upgraded.startsWith("https://")) {
-                    viewModel.openNewTab(upgraded, makeActive = true)
+                    viewModel.openNewTab(
+                        rawUrl = upgraded,
+                        makeActive = true,
+                        parentTabId = if (tab.isHome) null else tab.id,
+                        openedByWebPage = !tab.isHome
+                    )
                     return false
                 }
             }
@@ -373,7 +398,12 @@ fun createConfiguredWebView(
                     if (viewModel.adBlocker.shouldBlockPopup(dest, pageHost, isFromJsWindowOpen = !isRealAnchorTap)) {
                         viewModel.onPopupBlocked(tab.id, dest)
                     } else if (dest.startsWith("http://") || dest.startsWith("https://")) {
-                        viewModel.openNewTab(viewModel.upgradeToHttpsIfEnabled(dest), makeActive = true)
+                        viewModel.openNewTab(
+                            rawUrl = viewModel.upgradeToHttpsIfEnabled(dest),
+                            makeActive = true,
+                            parentTabId = if (tab.isHome) null else tab.id,
+                            openedByWebPage = !tab.isHome
+                        )
                     }
                     temp?.destroy()
                     return true
@@ -479,6 +509,7 @@ private fun injectPageEnhancements(
     if (viewModel.bypassCopyRestrictions.value) {
         view.evaluateJavascript(AdBlockerEngine.BYPASS_COPY_RESTRICTIONS_JS, null)
     }
+    view.evaluateJavascript(AdBlockerEngine.AUDIO_MONITOR_JS, null)
 }
 
 fun setWebViewDesktopMode(webView: WebView, enabled: Boolean) {

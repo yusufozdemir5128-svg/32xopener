@@ -47,15 +47,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Cookie
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DeleteSweep
-import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.DesktopWindows
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
@@ -117,6 +118,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.BrowserTab
+import com.example.data.SiteDataManager
 import kotlinx.coroutines.launch
 
 @Composable
@@ -143,6 +145,7 @@ fun BrowserScreen(
     val bridgeMapping by viewModel.bridgeMapping.collectAsStateWithLifecycle()
     val history by viewModel.history.collectAsStateWithLifecycle()
     val darkMode by viewModel.darkMode.collectAsStateWithLifecycle()
+    val webDarkMode by viewModel.webDarkMode.collectAsStateWithLifecycle()
     val alwaysHttps by viewModel.alwaysHttps.collectAsStateWithLifecycle()
     val bypassCopyRestrictions by viewModel.bypassCopyRestrictions.collectAsStateWithLifecycle()
     val rememberSession by viewModel.rememberSession.collectAsStateWithLifecycle()
@@ -160,6 +163,7 @@ fun BrowserScreen(
     val showHtmlSheet by viewModel.showHtmlSheet.collectAsStateWithLifecycle()
     val showTabsSheet by viewModel.showTabsSheet.collectAsStateWithLifecycle()
     val showHistorySheet by viewModel.showHistorySheet.collectAsStateWithLifecycle()
+    val showSiteDataSheet by viewModel.showSiteDataSheet.collectAsStateWithLifecycle()
     val showSettingsScreen by viewModel.showSettingsScreen.collectAsStateWithLifecycle()
 
     val activeTab = remember(tabs, activeTabId) {
@@ -182,26 +186,42 @@ fun BrowserScreen(
     // Keep WebView instances alive per tab for instant zero-reload switching
     val webViews = remember { mutableStateMapOf<String, WebView>() }
 
-    // Update omnibox display when switching tabs or page finishes loading
-    LaunchedEffect(activeTab.id, activeTab.url, activeTab.isHome, activeTab.isNewTab, omniboxFocused) {
-        if (!omniboxFocused) {
-            omniboxText = when {
-                activeTab.isHome -> "xopener.html"
-                activeTab.isNewTab -> ""
-                else -> runCatching {
-                    val uri = Uri.parse(activeTab.url)
-                    val host = uri.host?.removePrefix("www.") ?: activeTab.url
-                    val path = uri.encodedPath?.takeIf { it.length > 1 } ?: ""
-                    host + path
-                }.getOrNull() ?: activeTab.url
-            }
+    val clearOmniboxFocus = {
+        focusManager.clearFocus(force = true)
+        keyboardController?.hide()
+        omniboxFocused = false
+    }
+
+    val formatTabAddress: (BrowserTab) -> String = { tab ->
+        when {
+            tab.isHome -> "xopener.html"
+            tab.isNewTab -> ""
+            else -> runCatching {
+                val uri = Uri.parse(tab.url)
+                val host = uri.host?.removePrefix("www.") ?: tab.url
+                val path = uri.encodedPath?.takeIf { it.length > 1 } ?: ""
+                host + path
+            }.getOrNull() ?: tab.url
         }
     }
 
-    // Apply dark mode dynamically across all active WebViews
-    LaunchedEffect(darkMode) {
+    // Switching or closing tabs always closes omnibox focus & keyboard and refreshes address immediately
+    LaunchedEffect(activeTab.id) {
+        clearOmniboxFocus()
+        omniboxText = formatTabAddress(activeTab)
+    }
+
+    // Update omnibox display when page URL updates and user is not editing
+    LaunchedEffect(activeTab.url, activeTab.isHome, activeTab.isNewTab, omniboxFocused) {
+        if (!omniboxFocused) {
+            omniboxText = formatTabAddress(activeTab)
+        }
+    }
+
+    // Apply independent website dark mode dynamically across all active WebViews
+    LaunchedEffect(webDarkMode) {
         webViews.values.forEach { wv ->
-            BrowserViewModel.applyDarkModeToWebView(wv, darkMode)
+            BrowserViewModel.applyDarkModeToWebView(wv, webDarkMode)
         }
     }
 
@@ -283,13 +303,19 @@ fun BrowserScreen(
                 isBookmarked = isCurrentBookmarked,
                 shieldActive = shieldActive,
                 blockedCount = activeTab.pageBlockedCount,
-                syncExternalLinked = syncInfo.isExternalLinked,
-                syncOk = syncInfo.syncOk,
-                darkMode = darkMode,
                 showOverflowMenu = showOverflowMenu,
-                onSelectTab = { viewModel.selectTab(it) },
-                onCloseTab = { viewModel.closeTab(it) },
-                onNewTab = { viewModel.openBlankNewTab() },
+                onSelectTab = {
+                    clearOmniboxFocus()
+                    viewModel.selectTab(it)
+                },
+                onCloseTab = {
+                    clearOmniboxFocus()
+                    viewModel.closeTab(it)
+                },
+                onNewTab = {
+                    clearOmniboxFocus()
+                    viewModel.openBlankNewTab()
+                },
                 onOmniboxTextChange = { omniboxText = it },
                 onOmniboxFocusChange = { focused ->
                     omniboxFocused = focused
@@ -302,47 +328,60 @@ fun BrowserScreen(
                 },
                 onOmniboxSubmit = {
                     val target = omniboxText
-                    focusManager.clearFocus()
-                    omniboxFocused = false
+                    clearOmniboxFocus()
                     viewModel.navigateFromOmnibox(target)
                 },
                 onClearOmnibox = { omniboxText = "" },
-                onShieldClick = { viewModel.setShowAdBlockSheet(true) },
-                onBookmarkOrSyncClick = {
-                    when {
-                        activeTab.isHome -> viewModel.setShowSyncSheet(true)
-                        activeTab.isNewTab -> viewModel.setShowSyncSheet(true)
-                        else -> viewModel.openBookmarkSheetForCurrentTab()
-                    }
+                onShieldClick = {
+                    clearOmniboxFocus()
+                    viewModel.setShowAdBlockSheet(true)
                 },
-                onTabsSheetClick = { viewModel.setShowTabsSheet(true) },
+                onSiteDataClick = {
+                    clearOmniboxFocus()
+                    viewModel.setShowSiteDataSheet(true)
+                },
+                onBookmarkClick = {
+                    clearOmniboxFocus()
+                    viewModel.openBookmarkSheetForCurrentTab()
+                },
+                onTabsSheetClick = {
+                    clearOmniboxFocus()
+                    viewModel.setShowTabsSheet(true)
+                },
                 onToggleMenu = { showOverflowMenu = it },
                 onBack = {
                     showOverflowMenu = false
+                    clearOmniboxFocus()
                     viewModel.triggerBack()
                 },
                 onForward = {
                     showOverflowMenu = false
+                    clearOmniboxFocus()
                     viewModel.triggerForward()
                 },
                 onReloadOrStop = {
                     showOverflowMenu = false
+                    clearOmniboxFocus()
                     viewModel.triggerReloadOrStop()
                 },
                 onHome = {
                     showOverflowMenu = false
+                    clearOmniboxFocus()
                     viewModel.openHomeTab()
                 },
                 onOpenHistory = {
                     showOverflowMenu = false
+                    clearOmniboxFocus()
                     viewModel.setShowHistorySheet(true)
                 },
                 onOpenSettings = {
                     showOverflowMenu = false
+                    clearOmniboxFocus()
                     viewModel.setShowSettingsScreen(true)
                 },
                 onOpenAdBlock = {
                     showOverflowMenu = false
+                    clearOmniboxFocus()
                     viewModel.setShowAdBlockSheet(true)
                 },
                 onToggleDesktop = {
@@ -393,7 +432,7 @@ fun BrowserScreen(
                 tabs = tabs.filterNot { it.isNewTab },
                 activeTabId = if (activeTab.isNewTab) "" else activeTab.id,
                 webViews = webViews,
-                darkMode = darkMode,
+                darkMode = webDarkMode,
                 viewModel = viewModel,
                 onMessage = { msg -> viewModel.showMessage(msg) }
             )
@@ -511,11 +550,33 @@ fun BrowserScreen(
         )
     }
 
+    if (showSiteDataSheet) {
+        val knownHosts = remember(tabs, history) {
+            (tabs.mapNotNull { SiteDataManager.extractHost(it.url) } +
+                history.mapNotNull { SiteDataManager.extractHost(it.url) }).distinct()
+        }
+        SiteDataSheet(
+            activeUrl = if (activeTab.isHome || activeTab.isNewTab) null else activeTab.url,
+            knownHosts = knownHosts,
+            onDismiss = { viewModel.setShowSiteDataSheet(false) },
+            onSiteCleared = { host ->
+                viewModel.reloadTabsMatchingHost(host)
+                viewModel.showMessage(context.getString(R.string.site_data_cleared_toast, host))
+            },
+            onAllCleared = {
+                viewModel.showMessage(context.getString(R.string.site_data_all_cleared_toast))
+            }
+        )
+    }
+
     contextMenuState?.let { ctxState ->
         WebContextMenuSheet(
             state = ctxState,
             onDismiss = { viewModel.dismissWebContextMenu() },
-            onOpenLinkNewTab = { url -> viewModel.openNewTab(url, makeActive = true) },
+            onOpenLinkNewTab = { url ->
+                viewModel.openNewTab(url, makeActive = false, parentTabId = activeTab.id)
+                viewModel.showMessage(context.getString(R.string.link_opened_background_toast))
+            },
             onCopyLinkUrl = { url ->
                 val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                 cb.setPrimaryClip(ClipData.newPlainText("URL", url))
@@ -527,10 +588,11 @@ fun BrowserScreen(
                 viewModel.showMessage(context.getString(R.string.ctx_link_text_copied))
             },
             onSearchImageGoogle = { imgUrl ->
-                viewModel.openGoogleImageSearch(imgUrl)
+                viewModel.openGoogleImageSearch(imgUrl, parentTabId = activeTab.id)
             },
             onOpenImageNewTab = { imgUrl ->
-                viewModel.openNewTab(imgUrl, makeActive = true)
+                viewModel.openNewTab(imgUrl, makeActive = false, parentTabId = activeTab.id)
+                viewModel.showMessage(context.getString(R.string.link_opened_background_toast))
             },
             onCopyImageUrl = { imgUrl ->
                 val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -543,6 +605,7 @@ fun BrowserScreen(
     if (showSettingsScreen) {
         SettingsScreen(
             darkMode = darkMode,
+            webDarkMode = webDarkMode,
             alwaysHttps = alwaysHttps,
             bypassCopyRestrictions = bypassCopyRestrictions,
             rememberSession = rememberSession,
@@ -552,8 +615,10 @@ fun BrowserScreen(
             providers = adBlockProviders,
             providerLoading = providerLoading,
             htmlInfo = htmlInfo,
+            txtFileName = syncInfo.fileName,
             onClose = { viewModel.setShowSettingsScreen(false) },
             onToggleDarkMode = { viewModel.toggleDarkMode() },
+            onToggleWebDarkMode = { viewModel.setWebDarkMode(it) },
             onToggleAlwaysHttps = { viewModel.setAlwaysHttps(it) },
             onToggleBypassCopy = { viewModel.setBypassCopyRestrictions(it) },
             onToggleRememberSession = { viewModel.setRememberSession(it) },
@@ -622,19 +687,37 @@ private fun WebViewContainerHost(
                     created
                 }
                 val shouldBeVisible = tab.id == activeTabId
-                val nextVisibility = if (shouldBeVisible) View.VISIBLE else View.GONE
+                val keepAliveForAudio = !shouldBeVisible && tab.isAudioPlaying
+                val nextVisibility = if (shouldBeVisible || keepAliveForAudio) View.VISIBLE else View.GONE
+                val nextZ = if (shouldBeVisible) 10f else 0f
+
                 if (wv.visibility != nextVisibility) {
                     wv.visibility = nextVisibility
-                    if (shouldBeVisible) {
+                }
+                if (wv.translationZ != nextZ) {
+                    wv.translationZ = nextZ
+                }
+                wv.isFocusable = shouldBeVisible
+                wv.isFocusableInTouchMode = shouldBeVisible
+                wv.importantForAccessibility = if (shouldBeVisible) {
+                    View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                } else {
+                    View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                }
+
+                // Never call wv.onPause() on background tabs: Chromium WebView pauses HTML5
+                // audio/video decoding and JS playback immediately on onPause().
+                val isHighPriority = shouldBeVisible || keepAliveForAudio
+                val prevHighPriority = wv.getTag(com.example.R.id.tag_webview_high_priority) as? Boolean
+                if (prevHighPriority != isHighPriority) {
+                    wv.setTag(com.example.R.id.tag_webview_high_priority, isHighPriority)
+                    if (isHighPriority) {
                         wv.onResume()
                         if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
                             wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
                         }
-                    } else {
-                        wv.onPause()
-                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                            wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, false)
-                        }
+                    } else if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                        wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, false)
                     }
                 }
             }
@@ -654,9 +737,6 @@ private fun OperaBottomDock(
     isBookmarked: Boolean,
     shieldActive: Boolean,
     blockedCount: Int,
-    syncExternalLinked: Boolean,
-    syncOk: Boolean,
-    darkMode: Boolean,
     showOverflowMenu: Boolean,
     onSelectTab: (String) -> Unit,
     onCloseTab: (String) -> Unit,
@@ -666,7 +746,8 @@ private fun OperaBottomDock(
     onOmniboxSubmit: () -> Unit,
     onClearOmnibox: () -> Unit,
     onShieldClick: () -> Unit,
-    onBookmarkOrSyncClick: () -> Unit,
+    onSiteDataClick: () -> Unit,
+    onBookmarkClick: () -> Unit,
     onTabsSheetClick: () -> Unit,
     onToggleMenu: (Boolean) -> Unit,
     onBack: () -> Unit,
@@ -700,17 +781,17 @@ private fun OperaBottomDock(
         Column(modifier = Modifier.navigationBarsPadding()) {
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 0.75.dp)
 
-            // ROW 1: Bottom mini rounded-rectangle tab strip + pinned "+" new tab button
+            // ROW 1: Slim Opera-like mini rounded-rectangle tab strip + pinned "+" new tab button
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 6.dp, bottom = 4.dp, start = 6.dp, end = 6.dp),
+                    .padding(top = 3.dp, bottom = 2.dp, start = 6.dp, end = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 LazyRow(
                     state = listState,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    contentPadding = PaddingValues(end = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    contentPadding = PaddingValues(end = 5.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.weight(1f)
                 ) {
@@ -728,39 +809,43 @@ private fun OperaBottomDock(
                     }
                 }
 
-                // Always-visible working "+" New Tab button at far right of tab strip
-                IconButton(
-                    onClick = onNewTab,
-                    modifier = Modifier.testTag("bottom_new_tab_button")
+                // Compact "+" New Tab button pinned at far right of tab strip
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .clickable { onNewTab() }
+                        .testTag("bottom_new_tab_button"),
+                    contentAlignment = Alignment.Center
                 ) {
                     Surface(
                         shape = CircleShape,
                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
-                        modifier = Modifier.size(36.dp)
+                        modifier = Modifier.size(28.dp)
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
                                 imageVector = Icons.Rounded.Add,
                                 contentDescription = stringResource(R.string.cd_new_tab),
                                 tint = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier.size(17.dp)
                             )
                         }
                     }
                 }
             }
 
-            // ROW 2: Opera-style URL pill (Shield | URL | Bookmark+) + Tabs Counter + Home + More Menu
+            // ROW 2: Slim Opera-style URL pill (Shield | URL | SiteData | Bookmark+) + Tabs + Home + More
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 8.dp, end = 2.dp, top = 2.dp, bottom = 8.dp),
+                    .padding(start = 6.dp, end = 2.dp, top = 1.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(0.dp)
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Surface(
-                    shape = RoundedCornerShape(24.dp),
+                    shape = RoundedCornerShape(19.dp),
                     color = MaterialTheme.colorScheme.surfaceContainer,
                     border = BorderStroke(
                         width = if (omniboxFocused) 1.5.dp else 1.dp,
@@ -769,42 +854,46 @@ private fun OperaBottomDock(
                     ),
                     modifier = Modifier
                         .weight(1f)
-                        .height(48.dp)
+                        .height(38.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxSize(),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         // Shield button on left inside pill
-                        IconButton(
-                            onClick = onShieldClick,
-                            modifier = Modifier.testTag("ad_shield_button")
+                        Box(
+                            modifier = Modifier
+                                .width(34.dp)
+                                .height(38.dp)
+                                .clip(CircleShape)
+                                .clickable { onShieldClick() }
+                                .testTag("ad_shield_button"),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = if (shieldActive) Icons.Rounded.VerifiedUser
-                                    else Icons.Rounded.Shield,
-                                    contentDescription = stringResource(R.string.cd_ad_shield),
-                                    tint = if (shieldActive) Color(0xFF4ADE80)
-                                    else MaterialTheme.colorScheme.error,
-                                    modifier = Modifier.size(21.dp)
-                                )
-                                if (shieldActive && blockedCount > 0) {
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .clip(CircleShape)
-                                            .background(MaterialTheme.colorScheme.primary)
-                                            .padding(horizontal = 3.dp)
-                                    ) {
-                                        Text(
-                                            text = if (blockedCount > 99) "99+" else blockedCount.toString(),
-                                            color = MaterialTheme.colorScheme.onPrimary,
-                                            fontSize = 7.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            lineHeight = 9.sp
-                                        )
-                                    }
+                            Icon(
+                                imageVector = if (shieldActive) Icons.Rounded.VerifiedUser
+                                else Icons.Rounded.Shield,
+                                contentDescription = stringResource(R.string.cd_ad_shield),
+                                tint = if (shieldActive) Color(0xFF4ADE80)
+                                else MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(19.dp)
+                            )
+                            if (shieldActive && blockedCount > 0) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(top = 4.dp, end = 2.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.primary)
+                                        .padding(horizontal = 3.dp)
+                                ) {
+                                    Text(
+                                        text = if (blockedCount > 99) "99+" else blockedCount.toString(),
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                        fontSize = 7.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        lineHeight = 9.sp
+                                    )
                                 }
                             }
                         }
@@ -817,7 +906,7 @@ private fun OperaBottomDock(
                             if (omniboxText.isEmpty()) {
                                 Text(
                                     text = stringResource(R.string.address_bar_placeholder),
-                                    style = MaterialTheme.typography.bodyMedium,
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp),
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
@@ -828,6 +917,7 @@ private fun OperaBottomDock(
                                 onValueChange = onOmniboxTextChange,
                                 singleLine = true,
                                 textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                    fontSize = 13.sp,
                                     color = MaterialTheme.colorScheme.onSurface
                                 ),
                                 cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
@@ -846,58 +936,58 @@ private fun OperaBottomDock(
                             )
                         }
 
-                        // Right inside pill: Clear when typing, otherwise Bookmark+ (or TXT Sync dot on Home)
+                        // Right inside pill: Clear when typing, otherwise Site Data (and Bookmark+ on web tabs)
                         if (omniboxFocused && omniboxText.isNotEmpty()) {
-                            IconButton(
-                                onClick = onClearOmnibox,
-                                modifier = Modifier.testTag("omnibox_clear_button")
+                            Box(
+                                modifier = Modifier
+                                    .width(34.dp)
+                                    .height(38.dp)
+                                    .clip(CircleShape)
+                                    .clickable { onClearOmnibox() }
+                                    .testTag("omnibox_clear_button"),
+                                contentAlignment = Alignment.Center
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Close,
                                     contentDescription = stringResource(R.string.cd_clear_url),
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(18.dp)
+                                    modifier = Modifier.size(17.dp)
                                 )
                             }
                         } else {
-                            IconButton(
-                                onClick = onBookmarkOrSyncClick,
-                                modifier = Modifier.testTag(
-                                    if (activeTab.isHome || activeTab.isNewTab) "sync_status_button"
-                                    else "bookmark_button"
-                                )
+                            Box(
+                                modifier = Modifier
+                                    .width(34.dp)
+                                    .height(38.dp)
+                                    .clip(CircleShape)
+                                    .clickable { onSiteDataClick() }
+                                    .testTag("site_data_button"),
+                                contentAlignment = Alignment.Center
                             ) {
-                                if (activeTab.isHome || activeTab.isNewTab) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Description,
-                                            contentDescription = stringResource(R.string.cd_sync_status),
-                                            tint = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.size(20.dp)
-                                        )
-                                        Box(
-                                            modifier = Modifier
-                                                .align(Alignment.BottomEnd)
-                                                .size(8.dp)
-                                                .clip(CircleShape)
-                                                .background(
-                                                    when {
-                                                        syncExternalLinked && syncOk -> MaterialTheme.colorScheme.secondary
-                                                        syncExternalLinked -> MaterialTheme.colorScheme.error
-                                                        else -> MaterialTheme.colorScheme.tertiary
-                                                    }
-                                                )
-                                                .border(1.2.dp, MaterialTheme.colorScheme.surfaceContainer, CircleShape)
-                                        )
-                                    }
-                                } else {
+                                Icon(
+                                    imageVector = Icons.Rounded.Cookie,
+                                    contentDescription = stringResource(R.string.cd_site_data),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            if (!activeTab.isHome && !activeTab.isNewTab) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(34.dp)
+                                        .height(38.dp)
+                                        .clip(CircleShape)
+                                        .clickable { onBookmarkClick() }
+                                        .testTag("bookmark_button"),
+                                    contentAlignment = Alignment.Center
+                                ) {
                                     Icon(
                                         imageVector = if (isBookmarked) Icons.Rounded.Bookmark
                                         else Icons.Rounded.BookmarkAdd,
                                         contentDescription = stringResource(R.string.cd_bookmark),
                                         tint = if (isBookmarked) MaterialTheme.colorScheme.tertiary
                                         else MaterialTheme.colorScheme.onSurface,
-                                        modifier = Modifier.size(22.dp)
+                                        modifier = Modifier.size(19.dp)
                                     )
                                 }
                             }
@@ -906,17 +996,22 @@ private fun OperaBottomDock(
                 }
 
                 // Tab count badge [N]
-                IconButton(
-                    onClick = onTabsSheetClick,
-                    modifier = Modifier.testTag("nav_tabs_button")
+                Box(
+                    modifier = Modifier
+                        .width(36.dp)
+                        .height(38.dp)
+                        .clip(CircleShape)
+                        .clickable { onTabsSheetClick() }
+                        .testTag("nav_tabs_button"),
+                    contentAlignment = Alignment.Center
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(23.dp)
+                            .size(21.dp)
                             .border(
-                                width = 1.7.dp,
+                                width = 1.6.dp,
                                 color = MaterialTheme.colorScheme.onSurface,
-                                shape = RoundedCornerShape(6.dp)
+                                shape = RoundedCornerShape(5.dp)
                             ),
                         contentAlignment = Alignment.Center
                     ) {
@@ -924,7 +1019,7 @@ private fun OperaBottomDock(
                             text = if (tabs.size > 99) "∞" else tabs.size.toString(),
                             style = MaterialTheme.typography.labelSmall.copy(
                                 fontWeight = FontWeight.Bold,
-                                fontSize = 11.sp
+                                fontSize = 10.sp
                             ),
                             color = MaterialTheme.colorScheme.onSurface,
                             textAlign = TextAlign.Center
@@ -933,29 +1028,40 @@ private fun OperaBottomDock(
                 }
 
                 // Dedicated Home (Xopener) button directly next to tab count badge
-                IconButton(
-                    onClick = onHome,
-                    modifier = Modifier.testTag("nav_home_button")
+                Box(
+                    modifier = Modifier
+                        .width(36.dp)
+                        .height(38.dp)
+                        .clip(CircleShape)
+                        .clickable { onHome() }
+                        .testTag("nav_home_button"),
+                    contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Home,
                         contentDescription = stringResource(R.string.cd_home),
                         tint = if (activeTab.isHome) MaterialTheme.colorScheme.primary
                         else MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(23.dp)
+                        modifier = Modifier.size(21.dp)
                     )
                 }
 
                 // More / Settings Menu
                 Box {
-                    IconButton(
-                        onClick = { onToggleMenu(true) },
-                        modifier = Modifier.testTag("nav_more_button")
+                    Box(
+                        modifier = Modifier
+                            .width(34.dp)
+                            .height(38.dp)
+                            .clip(CircleShape)
+                            .clickable { onToggleMenu(true) }
+                            .testTag("nav_more_button"),
+                        contentAlignment = Alignment.Center
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.MoreVert,
                             contentDescription = stringResource(R.string.cd_more_menu),
-                            tint = MaterialTheme.colorScheme.onSurface
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(21.dp)
                         )
                     }
 
@@ -1127,21 +1233,21 @@ private fun MiniTabPill(
         }
     }
 
-    // Fixed uniform sleek rectangle size for ALL tabs (including Xopener)
+    // Fixed uniform sleek rectangle size (72dp = 2/3 of previous 108dp) for ALL tabs
     Box(
         modifier = Modifier
-            .width(108.dp)
-            .height(40.dp),
+            .width(72.dp)
+            .height(32.dp),
         contentAlignment = Alignment.Center
     ) {
         Surface(
-            shape = RoundedCornerShape(9.dp),
+            shape = RoundedCornerShape(8.dp),
             color = cardBg,
-            border = BorderStroke(if (isActive) 1.5.dp else 1.dp, borderColor),
+            border = BorderStroke(if (isActive) 1.4.dp else 1.dp, borderColor),
             modifier = Modifier
-                .width(108.dp)
-                .height(34.dp)
-                .clip(RoundedCornerShape(9.dp))
+                .width(72.dp)
+                .height(29.dp)
+                .clip(RoundedCornerShape(8.dp))
                 .clickable { onSelect() }
                 .testTag("bottom_tab_${tab.id}")
         ) {
@@ -1149,11 +1255,11 @@ private fun MiniTabPill(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(
-                        start = 8.dp,
-                        end = if (tab.isHome) 8.dp else 26.dp
+                        start = 6.dp,
+                        end = if (isActive && !tab.isHome) 20.dp else 6.dp
                     ),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 when {
                     tab.isHome -> {
@@ -1161,7 +1267,7 @@ private fun MiniTabPill(
                             imageVector = Icons.Rounded.Home,
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(14.dp)
+                            modifier = Modifier.size(13.dp)
                         )
                     }
                     favicon != null -> {
@@ -1171,7 +1277,7 @@ private fun MiniTabPill(
                             contentDescription = null,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier
-                                .size(14.dp)
+                                .size(13.dp)
                                 .clip(RoundedCornerShape(3.dp))
                         )
                     }
@@ -1180,15 +1286,24 @@ private fun MiniTabPill(
                             imageVector = Icons.Rounded.Language,
                             contentDescription = null,
                             tint = tintColor.copy(alpha = 0.9f),
-                            modifier = Modifier.size(14.dp)
+                            modifier = Modifier.size(13.dp)
                         )
                     }
+                }
+
+                if (tab.isAudioPlaying) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
+                        contentDescription = stringResource(R.string.cd_audio_playing),
+                        tint = Color(0xFF4ADE80),
+                        modifier = Modifier.size(11.dp)
+                    )
                 }
 
                 Text(
                     text = label,
                     style = MaterialTheme.typography.labelLarge.copy(
-                        fontSize = 11.5.sp,
+                        fontSize = 10.5.sp,
                         fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium
                     ),
                     color = if (isActive) MaterialTheme.colorScheme.onSurface
@@ -1200,15 +1315,14 @@ private fun MiniTabPill(
             }
         }
 
-        // Overlay close hit target so it never stretches tab width or height;
-        // Close glyph is right-aligned with 8dp margin to match the 8dp left margin.
-        if (!tab.isHome) {
+        // Show close "×" ONLY on the currently active non-home tab
+        if (isActive && !tab.isHome) {
             Box(
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
-                    .minimumInteractiveComponentSize()
-                    .size(28.dp)
-                    .clip(RoundedCornerShape(topEnd = 9.dp, bottomEnd = 9.dp))
+                    .width(22.dp)
+                    .height(32.dp)
+                    .clip(RoundedCornerShape(topEnd = 8.dp, bottomEnd = 8.dp))
                     .clickable { onClose() }
                     .testTag("bottom_tab_close_${tab.id}"),
                 contentAlignment = Alignment.CenterEnd
@@ -1216,10 +1330,10 @@ private fun MiniTabPill(
                 Icon(
                     imageVector = Icons.Rounded.Close,
                     contentDescription = stringResource(R.string.cd_close_tab),
-                    tint = MaterialTheme.colorScheme.onSurface.copy(alpha = if (isActive) 0.85f else 0.6f),
+                    tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.85f),
                     modifier = Modifier
-                        .padding(end = 8.dp)
-                        .size(13.dp)
+                        .padding(end = 6.dp)
+                        .size(12.dp)
                 )
             }
         }

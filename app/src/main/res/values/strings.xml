@@ -168,4 +168,20 @@
     <string name="settings_presets_title">Hazır Listeler (Tek Dokunuş)</string>
     <string name="settings_presets_added">Eklendi</string>
     <string name="settings_providers_refresh_all">Tüm Listeleri Güncelle</string>
+    <string name="settings_web_dark_mode">Siteler İçin Koyu Tema</string>
+    <string name="settings_web_dark_mode_desc">Web sitelerini koyu veya açık renkte gösterir</string>
+    <string name="site_data_title">Site Verileri ve Çerezler</string>
+    <string name="site_data_current_site">Mevcut Site</string>
+    <string name="site_data_all_sites">Tüm Kayıtlı Siteler</string>
+    <string name="site_data_cookies_count">%1$d çerez</string>
+    <string name="site_data_cookies_none">Çerez yok</string>
+    <string name="site_data_storage_label">Depolama: %1$s</string>
+    <string name="site_data_clear_current">Bu Sitenin Verilerini Sil</string>
+    <string name="site_data_clear_all">Tüm Site Verilerini Sil</string>
+    <string name="site_data_empty">Kayıtlı site verisi bulunamadı.</string>
+    <string name="site_data_cleared_toast">%1$s verileri ve çerezleri silindi</string>
+    <string name="site_data_all_cleared_toast">Tüm site verileri ve çerezleri silindi</string>
+    <string name="cd_site_data">Site Verileri ve Çerezler</string>
+    <string name="cd_audio_playing">Ses oynatılıyor</string>
+    <string name="link_opened_background_toast">Arka planda yeni sekmede açıldı</string>
 </resources>

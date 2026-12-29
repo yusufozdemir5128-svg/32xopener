@@ -527,6 +527,23 @@ class XopenerHtmlManager(context: Context) {
     };
   }
 
+  if (typeof window.clearMemory === 'function') {
+    const origClearMemory = window.clearMemory;
+    window.clearMemory = async function (force) {
+      const prevData = localStorage.getItem('linkMasterData');
+      const prevCats = localStorage.getItem('linkMasterCatalogs');
+      await origClearMemory.apply(this, arguments);
+      // Only notify native if localStorage was actually wiped (user confirmed the prompt)
+      if (localStorage.getItem('linkMasterData') === null && (prevData !== null || prevCats !== null || force)) {
+        try {
+          if (window.XopenerAndroid && typeof window.XopenerAndroid.clearMemory === 'function') {
+            window.XopenerAndroid.clearMemory();
+          }
+        } catch (e) {}
+      }
+    };
+  }
+
   const origOpen = window.open;
   window.open = function (url) {
     if (url && window.XopenerAndroid && typeof window.XopenerAndroid.openLinkInNewTab === 'function') {

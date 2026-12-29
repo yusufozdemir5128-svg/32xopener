@@ -31,6 +31,11 @@ class XopenerRepository(context: Context) {
     private val _darkMode = MutableStateFlow(prefs.getBoolean(KEY_DARK_MODE, true))
     val darkMode: StateFlow<Boolean> = _darkMode.asStateFlow()
 
+    private val _webDarkMode = MutableStateFlow(
+        prefs.getBoolean(KEY_WEB_DARK_MODE, prefs.getBoolean(KEY_DARK_MODE, true))
+    )
+    val webDarkMode: StateFlow<Boolean> = _webDarkMode.asStateFlow()
+
     private val _alwaysHttps = MutableStateFlow(prefs.getBoolean(KEY_ALWAYS_HTTPS, true))
     val alwaysHttps: StateFlow<Boolean> = _alwaysHttps.asStateFlow()
 
@@ -76,6 +81,11 @@ class XopenerRepository(context: Context) {
         _darkMode.value = enabled
     }
 
+    fun setWebDarkMode(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_WEB_DARK_MODE, enabled).apply()
+        _webDarkMode.value = enabled
+    }
+
     fun setAlwaysHttps(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_ALWAYS_HTTPS, enabled).apply()
         _alwaysHttps.value = enabled
@@ -113,6 +123,8 @@ class XopenerRepository(context: Context) {
                         put("isHome", tab.isHome)
                         put("isNewTab", tab.isNewTab)
                         put("isDesktopMode", tab.isDesktopMode)
+                        if (!tab.parentTabId.isNullOrBlank()) put("parentTabId", tab.parentTabId)
+                        put("openedByWebPage", tab.openedByWebPage)
                     }
                 )
             }
@@ -149,7 +161,9 @@ class XopenerRepository(context: Context) {
                             title = if (isHome) "Xopener" else o.optString("title", url).ifBlank { url },
                             isHome = isHome,
                             isNewTab = isNewTab,
-                            isDesktopMode = o.optBoolean("isDesktopMode", false)
+                            isDesktopMode = o.optBoolean("isDesktopMode", false),
+                            parentTabId = o.optString("parentTabId").takeIf { it.isNotBlank() },
+                            openedByWebPage = o.optBoolean("openedByWebPage", false)
                         )
                     )
                 }
@@ -562,6 +576,40 @@ class XopenerRepository(context: Context) {
         )
     }
 
+    /**
+     * Clears in-memory & internal Xopener data and unlinks any external TXT file
+     * (without deleting the user's external TXT backup file on disk).
+     */
+    fun clearXopenerMemory() {
+        val prev = prefs.getString(KEY_LINKED_URI, null)
+        if (!prev.isNullOrBlank()) {
+            runCatching {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                appContext.contentResolver.releasePersistableUriPermission(Uri.parse(prev), flags)
+            }
+        }
+        prefs.edit()
+            .remove(KEY_LINKED_URI)
+            .putString(KEY_FILE_NAME, INTERNAL_FILE_NAME)
+            .putBoolean(KEY_ENCRYPTED, false)
+            .apply()
+        lastRawPlainText = ""
+        _document.value = XopenerDocument()
+        runCatching {
+            if (internalFile.exists()) internalFile.writeText("", StandardCharsets.UTF_8)
+        }
+        _syncInfo.value = SyncInfo(
+            linkedUri = null,
+            fileName = INTERNAL_FILE_NAME,
+            isExternalLinked = false,
+            isEncrypted = false,
+            lastSyncedAt = System.currentTimeMillis(),
+            linkCount = 0,
+            catalogCount = 0,
+            syncOk = true
+        )
+    }
+
     suspend fun refreshFromExternalFile(): Result<SyncInfo> = withContext(Dispatchers.IO) {
         val uriStr = prefs.getString(KEY_LINKED_URI, null)
             ?: return@withContext Result.success(_syncInfo.value)
@@ -781,6 +829,7 @@ class XopenerRepository(context: Context) {
         private const val KEY_FILE_NAME = "linked_txt_name"
         private const val KEY_ENCRYPTED = "txt_encrypted"
         private const val KEY_DARK_MODE = "dark_mode_enabled"
+        private const val KEY_WEB_DARK_MODE = "web_dark_mode_enabled"
         private const val KEY_ALWAYS_HTTPS = "always_https_enabled"
         private const val KEY_BYPASS_COPY = "bypass_copy_restrictions"
         private const val KEY_REMEMBER_SESSION = "remember_session_enabled"

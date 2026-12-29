@@ -256,6 +256,84 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
             })();
         """.trimIndent()
 
+        // Lightweight media observer + background-playback Page Visibility guard
+        val AUDIO_MONITOR_JS: String = """
+            (function(){
+              if(window.__xopAudioMonitorDone || !window.XopenerAudio) return;
+              window.__xopAudioMonitorDone = true;
+              var lastState = null;
+              var lastPlayingAt = 0;
+              function hasActiveMedia(){
+                try {
+                  var nodes = document.querySelectorAll('audio,video');
+                  for (var i = 0; i < nodes.length; i++) {
+                    var el = nodes[i];
+                    if (!el.paused && !el.ended && !el.muted && el.volume > 0 && el.readyState >= 1) {
+                      return true;
+                    }
+                  }
+                } catch(e){}
+                return false;
+              }
+              function shouldKeepVisible(){
+                return hasActiveMedia() || (Date.now() - lastPlayingAt < 4000);
+              }
+              try {
+                var origHiddenDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden') ||
+                  Object.getOwnPropertyDescriptor(document, 'hidden');
+                var origStateDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState') ||
+                  Object.getOwnPropertyDescriptor(document, 'visibilityState');
+                if (origHiddenDesc && origHiddenDesc.configurable !== false) {
+                  Object.defineProperty(document, 'hidden', {
+                    configurable: true,
+                    get: function(){
+                      if (shouldKeepVisible()) return false;
+                      return origHiddenDesc.get ? origHiddenDesc.get.call(document) : false;
+                    }
+                  });
+                }
+                if (origStateDesc && origStateDesc.configurable !== false) {
+                  Object.defineProperty(document, 'visibilityState', {
+                    configurable: true,
+                    get: function(){
+                      if (shouldKeepVisible()) return 'visible';
+                      return origStateDesc.get ? origStateDesc.get.call(document) : 'visible';
+                    }
+                  });
+                }
+                ['visibilitychange', 'webkitvisibilitychange'].forEach(function(evt){
+                  document.addEventListener(evt, function(e){
+                    if (shouldKeepVisible()) {
+                      e.stopImmediatePropagation();
+                    }
+                  }, true);
+                  window.addEventListener(evt, function(e){
+                    if (shouldKeepVisible()) {
+                      e.stopImmediatePropagation();
+                    }
+                  }, true);
+                });
+              } catch(e){}
+              function checkAudio(){
+                try {
+                  var playing = hasActiveMedia();
+                  if (playing) {
+                    lastPlayingAt = Date.now();
+                  }
+                  if (playing !== lastState) {
+                    lastState = playing;
+                    window.XopenerAudio.setPlaying(playing);
+                  }
+                } catch(e){}
+              }
+              ['play','playing','pause','ended','emptied','volumechange','abort'].forEach(function(evt){
+                document.addEventListener(evt, checkAudio, true);
+              });
+              setInterval(checkAudio, 1200);
+              checkAudio();
+            })();
+        """.trimIndent()
+
         private val DOMAIN_TOKEN_REGEX = Regex("^[a-z0-9.-]+\\.[a-z]{2,}$")
 
         fun parseFilterList(rawText: String, maxDomains: Int = 85_000): Set<String> {

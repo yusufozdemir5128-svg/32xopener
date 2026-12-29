@@ -25,6 +25,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Contrast
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
@@ -70,6 +71,7 @@ import com.example.data.XopenerRepository
 @Composable
 fun SettingsScreen(
     darkMode: Boolean,
+    webDarkMode: Boolean,
     alwaysHttps: Boolean,
     bypassCopyRestrictions: Boolean,
     rememberSession: Boolean,
@@ -79,8 +81,10 @@ fun SettingsScreen(
     providers: List<AdBlockProvider>,
     providerLoading: Boolean,
     htmlInfo: CustomHtmlInfo,
+    txtFileName: String,
     onClose: () -> Unit,
     onToggleDarkMode: () -> Unit,
+    onToggleWebDarkMode: (Boolean) -> Unit,
     onToggleAlwaysHttps: (Boolean) -> Unit,
     onToggleBypassCopy: (Boolean) -> Unit,
     onToggleRememberSession: (Boolean) -> Unit,
@@ -145,6 +149,15 @@ fun SettingsScreen(
                     checked = darkMode,
                     testTag = "settings_dark_mode_switch",
                     onCheckedChange = { onToggleDarkMode() }
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                SettingsToggleRow(
+                    icon = Icons.Rounded.Contrast,
+                    title = stringResource(R.string.settings_web_dark_mode),
+                    subtitle = stringResource(R.string.settings_web_dark_mode_desc),
+                    checked = webDarkMode,
+                    testTag = "settings_web_dark_mode_switch",
+                    onCheckedChange = onToggleWebDarkMode
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 SettingsToggleRow(
@@ -473,6 +486,7 @@ fun SettingsScreen(
                 SettingsActionRow(
                     icon = Icons.Rounded.Description,
                     title = stringResource(R.string.settings_xopener_txt_row),
+                    subtitle = txtFileName,
                     testTag = "settings_txt_row",
                     onClick = onOpenTxtSettings
                 )

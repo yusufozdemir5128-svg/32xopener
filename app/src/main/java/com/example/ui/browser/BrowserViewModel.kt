@@ -103,6 +103,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     val bridgeMapping: StateFlow<HtmlBridgeMapping> = htmlManager.bridgeMapping
     val history: StateFlow<List<HistoryEntry>> = repository.history
     val darkMode: StateFlow<Boolean> = repository.darkMode
+    val webDarkMode: StateFlow<Boolean> = repository.webDarkMode
     val alwaysHttps: StateFlow<Boolean> = repository.alwaysHttps
     val bypassCopyRestrictions: StateFlow<Boolean> = repository.bypassCopyRestrictions
     val rememberSession: StateFlow<Boolean> = repository.rememberSession
@@ -138,6 +139,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     private val _showHistorySheet = MutableStateFlow(false)
     val showHistorySheet: StateFlow<Boolean> = _showHistorySheet.asStateFlow()
+
+    private val _showSiteDataSheet = MutableStateFlow(false)
+    val showSiteDataSheet: StateFlow<Boolean> = _showSiteDataSheet.asStateFlow()
 
     private val _showSettingsScreen = MutableStateFlow(false)
     val showSettingsScreen: StateFlow<Boolean> = _showSettingsScreen.asStateFlow()
@@ -335,14 +339,19 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _showTabsSheet.value = false
     }
 
-    fun openNewTab(rawUrl: String, makeActive: Boolean = true) {
+    fun openNewTab(
+        rawUrl: String,
+        makeActive: Boolean = true,
+        parentTabId: String? = null,
+        openedByWebPage: Boolean = false
+    ) {
         val cleanUrl = upgradeToHttpsIfEnabled(rawUrl)
         if (cleanUrl.isEmpty()) return
         val lower = cleanUrl.lowercase(Locale.ROOT)
         if (!lower.startsWith("http://") && !lower.startsWith("https://")) return
 
         if (isHomeUrl(cleanUrl)) {
-            switchActiveTab(HOME_TAB_ID)
+            if (makeActive) switchActiveTab(HOME_TAB_ID)
             return
         }
 
@@ -352,7 +361,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             isHome = false,
             isNewTab = false,
             isLoading = true,
-            progress = 10
+            progress = 10,
+            parentTabId = parentTabId,
+            openedByWebPage = openedByWebPage
         )
         _tabs.update { it + tab }
         assignFallbackTint(tab.id, cleanUrl)
@@ -363,9 +374,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun openGoogleImageSearch(imageUrl: String) {
+    fun openGoogleImageSearch(imageUrl: String, parentTabId: String? = null) {
         val encoded = URLEncoder.encode(imageUrl.trim(), StandardCharsets.UTF_8.name())
-        openNewTab("https://lens.google.com/uploadbyurl?url=$encoded", makeActive = true)
+        openNewTab(
+            rawUrl = "https://lens.google.com/uploadbyurl?url=$encoded",
+            makeActive = true,
+            parentTabId = parentTabId,
+            openedByWebPage = false
+        )
     }
 
     fun openHomeTab() {
@@ -387,7 +403,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (idx < 0) return
         val tab = currentList[idx]
         val tint = _tabTints.value[tabId]
-        pushClosedBatch(listOf(ClosedTabRecord(tab = tab, index = idx, tintColor = tint)))
+        pushClosedBatch(listOf(ClosedTabRecord(tab = tab.copy(isAudioPlaying = false), index = idx, tintColor = tint)))
 
         adBlocker.removeTab(tabId)
         tabHistoryStack.remove(tabId)
@@ -396,14 +412,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val remaining = currentList.filterNot { it.id == tabId }
         _tabs.value = remaining
         if (_activeTabId.value == tabId) {
-            var nextId: String? = null
-            while (tabHistoryStack.isNotEmpty() && nextId == null) {
-                val candidate = tabHistoryStack.removeLast()
-                if (remaining.any { it.id == candidate }) {
-                    nextId = candidate
-                }
-            }
-            val nextActive = nextId ?: remaining.lastOrNull()?.id ?: HOME_TAB_ID
+            val nextActive = pickNextTabAfterClose(currentList, tab, idx, remaining)
             _activeTabId.value = nextActive
             flushPendingXopenerPushIfHome(nextActive)
         }
@@ -413,6 +422,36 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 getApplication<Application>().getString(R.string.tab_closed_undo_msg, tab.title)
             )
         )
+    }
+
+    private fun pickNextTabAfterClose(
+        originalList: List<BrowserTab>,
+        closedTab: BrowserTab,
+        closedIndex: Int,
+        remaining: List<BrowserTab>
+    ): String {
+        // 1. If this tab was opened from a non-home parent tab that is still open, go back to it
+        val parentId = closedTab.parentTabId
+        if (!parentId.isNullOrBlank() && parentId != HOME_TAB_ID) {
+            val parent = remaining.firstOrNull { it.id == parentId && !it.isHome }
+            if (parent != null) return parent.id
+        }
+        // 2. Otherwise prefer immediate LEFT non-home tab (ignoring Xopener home tab)
+        for (i in closedIndex - 1 downTo 0) {
+            val candidate = originalList[i]
+            if (!candidate.isHome && remaining.any { it.id == candidate.id }) {
+                return candidate.id
+            }
+        }
+        // 3. Otherwise prefer immediate RIGHT non-home tab
+        for (i in closedIndex + 1 until originalList.size) {
+            val candidate = originalList[i]
+            if (!candidate.isHome && remaining.any { it.id == candidate.id }) {
+                return candidate.id
+            }
+        }
+        // 4. Only if no non-home tabs remain, fall back to Xopener Home tab
+        return HOME_TAB_ID
     }
 
     fun closeOtherTabs() {
@@ -485,7 +524,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                         isNewTab = false,
                         isLoading = true,
                         progress = 15,
-                        pageBlockedCount = 0
+                        pageBlockedCount = 0,
+                        isAudioPlaying = false
                     )
                 } else it
             }
@@ -671,8 +711,19 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             _events.tryEmit(BrowserUiEvent.GoBackTab(active.id))
             return
         }
-        // NEVER close the current tab on Back — switch back to the previously active tab instead!
         val currentTabs = _tabs.value
+        // If this tab was automatically opened by a web page and has no history,
+        // pressing Back treats it as accidental, closes it, and returns to its parent tab!
+        val parentId = active.parentTabId
+        if (active.openedByWebPage &&
+            !active.isHome &&
+            !parentId.isNullOrBlank() &&
+            currentTabs.any { it.id == parentId }
+        ) {
+            closeTab(active.id)
+            return
+        }
+        // Otherwise NEVER close user-opened tabs on Back — switch to prior active tab
         var previousId: String? = null
         while (tabHistoryStack.isNotEmpty() && previousId == null) {
             val candidate = tabHistoryStack.removeLast()
@@ -692,6 +743,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 flushPendingXopenerPushIfHome(HOME_TAB_ID)
             }
         }
+    }
+
+    fun onTabAudioStateChanged(tabId: String, playing: Boolean) {
+        val current = _tabs.value.firstOrNull { it.id == tabId } ?: return
+        if (current.isAudioPlaying == playing) return
+        _tabs.update { list ->
+            list.map { if (it.id == tabId) it.copy(isAudioPlaying = playing) else it }
+        }
+    }
+
+    fun onXopenerClearMemory() {
+        pendingXopenerPush = false
+        pendingForcePushEmpty = false
+        repository.clearXopenerMemory()
     }
 
     fun triggerForward() {
@@ -724,6 +789,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun toggleDarkMode() {
         repository.setDarkMode(!repository.darkMode.value)
+    }
+
+    fun setWebDarkMode(enabled: Boolean) {
+        repository.setWebDarkMode(enabled)
     }
 
     fun setAlwaysHttps(enabled: Boolean) {
@@ -862,8 +931,24 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _showHistorySheet.value = show
     }
 
+    fun setShowSiteDataSheet(show: Boolean) {
+        _showSiteDataSheet.value = show
+    }
+
     fun setShowSettingsScreen(show: Boolean) {
         _showSettingsScreen.value = show
+    }
+
+    fun reloadTabsMatchingHost(host: String) {
+        val cleanHost = host.lowercase(Locale.ROOT).removePrefix("www.")
+        _tabs.value.forEach { tab ->
+            if (!tab.isHome && !tab.isNewTab) {
+                val tabHost = runCatching { Uri.parse(tab.url).host?.lowercase(Locale.ROOT)?.removePrefix("www.") }.getOrNull()
+                if (tabHost == cleanHost || tabHost?.endsWith(".$cleanHost") == true) {
+                    _events.tryEmit(BrowserUiEvent.ReloadTab(tab.id))
+                }
+            }
+        }
     }
 
     fun showWebContextMenu(linkUrl: String?, linkText: String?, imageUrl: String?) {

@@ -980,6 +980,11 @@ async function clearMemory(force) {
     .forEach(k => localStorage.removeItem(k));
   fileHandle = null;
   await clearHandle();
+  try {
+    if (window.XopenerAndroid && typeof window.XopenerAndroid.clearMemory === 'function') {
+      window.XopenerAndroid.clearMemory();
+    }
+  } catch (e) {}
   location.reload();
 }
 

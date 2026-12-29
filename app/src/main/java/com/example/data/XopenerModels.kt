@@ -90,7 +90,10 @@ data class BrowserTab(
     val canGoBack: Boolean = false,
     val canGoForward: Boolean = false,
     val isDesktopMode: Boolean = false,
-    val pageBlockedCount: Int = 0
+    val pageBlockedCount: Int = 0,
+    val parentTabId: String? = null,
+    val openedByWebPage: Boolean = false,
+    val isAudioPlaying: Boolean = false
 )
 
 data class HistoryEntry(
