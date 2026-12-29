@@ -75,8 +75,10 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -115,6 +117,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.BrowserTab
+import kotlinx.coroutines.launch
 
 @Composable
 fun BrowserScreen(
@@ -142,6 +145,9 @@ fun BrowserScreen(
     val darkMode by viewModel.darkMode.collectAsStateWithLifecycle()
     val alwaysHttps by viewModel.alwaysHttps.collectAsStateWithLifecycle()
     val bypassCopyRestrictions by viewModel.bypassCopyRestrictions.collectAsStateWithLifecycle()
+    val rememberSession by viewModel.rememberSession.collectAsStateWithLifecycle()
+    val autoUpdateProviders by viewModel.autoUpdateProviders.collectAsStateWithLifecycle()
+    val canUndoClosedTab by viewModel.canUndoClosedTab.collectAsStateWithLifecycle()
     val adBlockSettings by viewModel.adBlockSettings.collectAsStateWithLifecycle()
     val adBlockProviders by viewModel.adBlockProviders.collectAsStateWithLifecycle()
     val providerLoading by viewModel.providerLoading.collectAsStateWithLifecycle()
@@ -203,7 +209,22 @@ fun BrowserScreen(
     LaunchedEffect(Unit) {
         viewModel.events.collect { event ->
             when (event) {
-                is BrowserUiEvent.ShowMessage -> snackbarHostState.showSnackbar(event.message)
+                is BrowserUiEvent.ShowMessage -> {
+                    launch { snackbarHostState.showSnackbar(event.message) }
+                }
+                is BrowserUiEvent.ShowUndoCloseTab -> {
+                    launch {
+                        snackbarHostState.currentSnackbarData?.dismiss()
+                        val result = snackbarHostState.showSnackbar(
+                            message = event.message,
+                            actionLabel = context.getString(R.string.undo_action),
+                            duration = SnackbarDuration.Long
+                        )
+                        if (result == SnackbarResult.ActionPerformed) {
+                            viewModel.undoCloseTab()
+                        }
+                    }
+                }
                 is BrowserUiEvent.RequestOpenTxtPicker -> onOpenTxtPicker()
                 is BrowserUiEvent.RequestOpenHtmlPicker -> onOpenHtmlPicker()
                 is BrowserUiEvent.RequestCreateTxtFile -> onCreateTxtFile()
@@ -470,10 +491,12 @@ fun BrowserScreen(
         TabsSheet(
             tabs = tabs,
             activeTabId = activeTab.id,
+            canUndoClosedTab = canUndoClosedTab,
             onDismiss = { viewModel.setShowTabsSheet(false) },
             onSelectTab = { viewModel.selectTab(it) },
             onCloseTab = { viewModel.closeTab(it) },
             onCloseOthers = { viewModel.closeOtherTabs() },
+            onUndoCloseTab = { viewModel.undoCloseTab() },
             onNewTab = { viewModel.openBlankNewTab() }
         )
     }
@@ -522,6 +545,8 @@ fun BrowserScreen(
             darkMode = darkMode,
             alwaysHttps = alwaysHttps,
             bypassCopyRestrictions = bypassCopyRestrictions,
+            rememberSession = rememberSession,
+            autoUpdateProviders = autoUpdateProviders,
             adBlockSettings = adBlockSettings,
             builtInDomainCount = viewModel.adBlocker.getBuiltInDomainCount(),
             providers = adBlockProviders,
@@ -531,12 +556,15 @@ fun BrowserScreen(
             onToggleDarkMode = { viewModel.toggleDarkMode() },
             onToggleAlwaysHttps = { viewModel.setAlwaysHttps(it) },
             onToggleBypassCopy = { viewModel.setBypassCopyRestrictions(it) },
+            onToggleRememberSession = { viewModel.setRememberSession(it) },
+            onToggleAutoUpdateProviders = { viewModel.setAutoUpdateProviders(it) },
             onToggleAdBlock = { viewModel.setAdBlockEnabled(it) },
             onToggleCosmetic = { viewModel.setCosmeticFilterEnabled(it) },
             onTogglePopup = { viewModel.setPopupBlockEnabled(it) },
             onAddProvider = { url, name -> viewModel.addAdBlockProvider(url, name) },
             onToggleProvider = { id, enabled -> viewModel.toggleAdBlockProvider(id, enabled) },
             onRefreshProvider = { provider -> viewModel.refreshAdBlockProvider(provider) },
+            onRefreshAllProviders = { viewModel.refreshAllAdBlockProviders() },
             onRemoveProvider = { id -> viewModel.removeAdBlockProvider(id) },
             onOpenHtmlSettings = { viewModel.setShowHtmlSheet(true) },
             onOpenTxtSettings = { viewModel.setShowSyncSheet(true) },
@@ -593,7 +621,22 @@ private fun WebViewContainerHost(
                     )
                     created
                 }
-                wv.visibility = if (tab.id == activeTabId) View.VISIBLE else View.GONE
+                val shouldBeVisible = tab.id == activeTabId
+                val nextVisibility = if (shouldBeVisible) View.VISIBLE else View.GONE
+                if (wv.visibility != nextVisibility) {
+                    wv.visibility = nextVisibility
+                    if (shouldBeVisible) {
+                        wv.onResume()
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                            wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                        }
+                    } else {
+                        wv.onPause()
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                            wv.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_BOUND, false)
+                        }
+                    }
+                }
             }
         }
     )
@@ -1122,8 +1165,9 @@ private fun MiniTabPill(
                         )
                     }
                     favicon != null -> {
+                        val imageBitmap = remember(favicon) { favicon.asImageBitmap() }
                         Image(
-                            bitmap = favicon.asImageBitmap(),
+                            bitmap = imageBitmap,
                             contentDescription = null,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier

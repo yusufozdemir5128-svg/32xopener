@@ -122,6 +122,18 @@ data class WebContextMenuState(
     val imageUrl: String? = null
 )
 
+data class PresetFilterList(
+    val name: String,
+    val url: String,
+    val description: String
+)
+
+data class SavedSession(
+    val tabs: List<BrowserTab>,
+    val activeTabId: String,
+    val tabHistoryStack: List<String> = emptyList()
+)
+
 const val XOPENER_ASSET_HOST = "appassets.androidplatform.net"
 const val XOPENER_ORIGIN = "https://$XOPENER_ASSET_HOST"
 const val XOPENER_HOME_URL = "$XOPENER_ORIGIN/assets/xopener.html"

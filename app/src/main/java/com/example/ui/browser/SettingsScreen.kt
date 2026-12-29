@@ -22,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DarkMode
@@ -30,6 +31,7 @@ import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -38,6 +40,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -61,6 +64,7 @@ import com.example.R
 import com.example.data.AdBlockProvider
 import com.example.data.AdBlockSettings
 import com.example.data.CustomHtmlInfo
+import com.example.data.XopenerRepository
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -68,6 +72,8 @@ fun SettingsScreen(
     darkMode: Boolean,
     alwaysHttps: Boolean,
     bypassCopyRestrictions: Boolean,
+    rememberSession: Boolean,
+    autoUpdateProviders: Boolean,
     adBlockSettings: AdBlockSettings,
     builtInDomainCount: Int,
     providers: List<AdBlockProvider>,
@@ -77,12 +83,15 @@ fun SettingsScreen(
     onToggleDarkMode: () -> Unit,
     onToggleAlwaysHttps: (Boolean) -> Unit,
     onToggleBypassCopy: (Boolean) -> Unit,
+    onToggleRememberSession: (Boolean) -> Unit,
+    onToggleAutoUpdateProviders: (Boolean) -> Unit,
     onToggleAdBlock: (Boolean) -> Unit,
     onToggleCosmetic: (Boolean) -> Unit,
     onTogglePopup: (Boolean) -> Unit,
     onAddProvider: (url: String, name: String) -> Unit,
     onToggleProvider: (id: String, enabled: Boolean) -> Unit,
     onRefreshProvider: (AdBlockProvider) -> Unit,
+    onRefreshAllProviders: () -> Unit,
     onRemoveProvider: (id: String) -> Unit,
     onOpenHtmlSettings: () -> Unit,
     onOpenTxtSettings: () -> Unit,
@@ -154,6 +163,15 @@ fun SettingsScreen(
                     checked = bypassCopyRestrictions,
                     testTag = "settings_bypass_copy_switch",
                     onCheckedChange = onToggleBypassCopy
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                SettingsToggleRow(
+                    icon = Icons.Rounded.Restore,
+                    title = stringResource(R.string.settings_remember_session),
+                    subtitle = stringResource(R.string.settings_remember_session_desc),
+                    checked = rememberSession,
+                    testTag = "settings_remember_session_switch",
+                    onCheckedChange = onToggleRememberSession
                 )
             }
 
@@ -265,6 +283,121 @@ fun SettingsScreen(
                             checked = provider.enabled,
                             onCheckedChange = { onToggleProvider(provider.id, it) }
                         )
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                SettingsToggleRow(
+                    title = stringResource(R.string.settings_auto_update_providers),
+                    subtitle = stringResource(R.string.settings_auto_update_providers_desc),
+                    checked = autoUpdateProviders,
+                    testTag = "settings_auto_update_providers_switch",
+                    onCheckedChange = onToggleAutoUpdateProviders
+                )
+
+                if (providers.isNotEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp)
+                            .padding(bottom = 12.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onRefreshAllProviders,
+                            enabled = !providerLoading,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("providers_refresh_all_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(stringResource(R.string.settings_providers_refresh_all))
+                        }
+                    }
+                }
+
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = stringResource(R.string.settings_presets_title),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    XopenerRepository.PRESET_FILTER_LISTS.forEach { preset ->
+                        val isAdded = providers.any {
+                            it.url.trim().equals(preset.url.trim(), ignoreCase = true)
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (isAdded) {
+                                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceContainerLowest
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable(enabled = !isAdded && !providerLoading) {
+                                    onAddProvider(preset.url, preset.name)
+                                }
+                                .testTag("preset_filter_${preset.name.lowercase().replace(" ", "_")}")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = preset.name,
+                                        style = MaterialTheme.typography.titleSmall
+                                    )
+                                    Text(
+                                        text = preset.description,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(8.dp))
+                                if (isAdded) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.CheckCircle,
+                                            contentDescription = stringResource(R.string.settings_presets_added),
+                                            tint = MaterialTheme.colorScheme.secondary,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Text(
+                                            text = stringResource(R.string.settings_presets_added),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.secondary
+                                        )
+                                    }
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Add,
+                                        contentDescription = stringResource(R.string.settings_provider_add),
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
 

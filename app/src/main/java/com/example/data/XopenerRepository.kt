@@ -37,6 +37,12 @@ class XopenerRepository(context: Context) {
     private val _bypassCopyRestrictions = MutableStateFlow(prefs.getBoolean(KEY_BYPASS_COPY, true))
     val bypassCopyRestrictions: StateFlow<Boolean> = _bypassCopyRestrictions.asStateFlow()
 
+    private val _rememberSession = MutableStateFlow(prefs.getBoolean(KEY_REMEMBER_SESSION, true))
+    val rememberSession: StateFlow<Boolean> = _rememberSession.asStateFlow()
+
+    private val _autoUpdateProviders = MutableStateFlow(prefs.getBoolean(KEY_AUTO_UPDATE_PROVIDERS, true))
+    val autoUpdateProviders: StateFlow<Boolean> = _autoUpdateProviders.asStateFlow()
+
     private val _adBlockSettings = MutableStateFlow(loadAdBlockSettings())
     val adBlockSettings: StateFlow<AdBlockSettings> = _adBlockSettings.asStateFlow()
 
@@ -78,6 +84,90 @@ class XopenerRepository(context: Context) {
     fun setBypassCopyRestrictions(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_BYPASS_COPY, enabled).apply()
         _bypassCopyRestrictions.value = enabled
+    }
+
+    fun setRememberSession(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_REMEMBER_SESSION, enabled).apply()
+        _rememberSession.value = enabled
+        if (!enabled) {
+            prefs.edit().remove(KEY_SAVED_SESSION_JSON).apply()
+        }
+    }
+
+    fun setAutoUpdateProviders(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_UPDATE_PROVIDERS, enabled).apply()
+        _autoUpdateProviders.value = enabled
+    }
+
+    // ---------- SESSION PERSISTENCE ----------
+    fun saveSession(tabs: List<BrowserTab>, activeTabId: String, historyStack: List<String>) {
+        if (!_rememberSession.value) return
+        runCatching {
+            val tabsArr = JSONArray()
+            tabs.forEach { tab ->
+                tabsArr.put(
+                    JSONObject().apply {
+                        put("id", tab.id)
+                        put("url", tab.url)
+                        put("title", tab.title)
+                        put("isHome", tab.isHome)
+                        put("isNewTab", tab.isNewTab)
+                        put("isDesktopMode", tab.isDesktopMode)
+                    }
+                )
+            }
+            val stackArr = JSONArray()
+            historyStack.takeLast(30).forEach { stackArr.put(it) }
+
+            val root = JSONObject().apply {
+                put("activeTabId", activeTabId)
+                put("tabs", tabsArr)
+                put("stack", stackArr)
+            }
+            prefs.edit().putString(KEY_SAVED_SESSION_JSON, root.toString()).apply()
+        }
+    }
+
+    fun loadSession(): SavedSession? {
+        if (!_rememberSession.value) return null
+        val raw = prefs.getString(KEY_SAVED_SESSION_JSON, null) ?: return null
+        return runCatching {
+            val root = JSONObject(raw)
+            val tabsArr = root.optJSONArray("tabs") ?: return null
+            val restored = buildList {
+                for (i in 0 until tabsArr.length()) {
+                    val o = tabsArr.optJSONObject(i) ?: continue
+                    val id = o.optString("id").takeIf { it.isNotBlank() } ?: continue
+                    val isHome = o.optBoolean("isHome", false)
+                    val isNewTab = o.optBoolean("isNewTab", false)
+                    val url = o.optString("url", if (isHome) XOPENER_HOME_URL else "")
+                    if (!isHome && !isNewTab && url.isBlank()) continue
+                    add(
+                        BrowserTab(
+                            id = id,
+                            url = if (isHome) XOPENER_HOME_URL else url,
+                            title = if (isHome) "Xopener" else o.optString("title", url).ifBlank { url },
+                            isHome = isHome,
+                            isNewTab = isNewTab,
+                            isDesktopMode = o.optBoolean("isDesktopMode", false)
+                        )
+                    )
+                }
+            }
+            if (restored.isEmpty()) return null
+            val stackArr = root.optJSONArray("stack")
+            val stack = buildList {
+                if (stackArr != null) {
+                    for (i in 0 until stackArr.length()) {
+                        val s = stackArr.optString(i)
+                        if (s.isNotBlank()) add(s)
+                    }
+                }
+            }
+            val active = root.optString("activeTabId").takeIf { id -> restored.any { it.id == id } }
+                ?: restored.first().id
+            SavedSession(tabs = restored, activeTabId = active, tabHistoryStack = stack)
+        }.getOrNull()
     }
 
     // ---------- AD BLOCK FILTER PROVIDERS ----------
@@ -172,7 +262,7 @@ class XopenerRepository(context: Context) {
                 conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { reader ->
                     val sb = StringBuilder()
                     val buf = CharArray(8192)
-                    val maxChars = 6 * 1024 * 1024
+                    val maxChars = 10 * 1024 * 1024
                     while (sb.length < maxChars) {
                         val read = reader.read(buf)
                         if (read <= 0) break
@@ -693,6 +783,9 @@ class XopenerRepository(context: Context) {
         private const val KEY_DARK_MODE = "dark_mode_enabled"
         private const val KEY_ALWAYS_HTTPS = "always_https_enabled"
         private const val KEY_BYPASS_COPY = "bypass_copy_restrictions"
+        private const val KEY_REMEMBER_SESSION = "remember_session_enabled"
+        private const val KEY_AUTO_UPDATE_PROVIDERS = "auto_update_providers"
+        private const val KEY_SAVED_SESSION_JSON = "saved_session_json"
         private const val KEY_ADBLOCK_ENABLED = "adblock_enabled"
         private const val KEY_ADBLOCK_COSMETIC = "adblock_cosmetic"
         private const val KEY_ADBLOCK_POPUP = "adblock_popup"
@@ -701,5 +794,33 @@ class XopenerRepository(context: Context) {
         private const val KEY_TOTAL_BLOCKED = "adblock_total_blocked"
         private const val KEY_HISTORY_JSON = "browsing_history_json"
         private const val MAX_HISTORY_ITEMS = 200
+
+        val PRESET_FILTER_LISTS = listOf(
+            PresetFilterList(
+                name = "AdGuard DNS",
+                url = "https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt",
+                description = "Reklam, izleyici ve pop-up"
+            ),
+            PresetFilterList(
+                name = "OISD Small",
+                url = "https://small.oisd.nl/",
+                description = "Hafif ve hızlı genel liste"
+            ),
+            PresetFilterList(
+                name = "StevenBlack Hosts",
+                url = "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
+                description = "Kapsamlı hosts engelleme"
+            ),
+            PresetFilterList(
+                name = "EasyList",
+                url = "https://easylist.to/easylist/easylist.txt",
+                description = "Standart web reklamları"
+            ),
+            PresetFilterList(
+                name = "EasyPrivacy",
+                url = "https://easylist.to/easylist/easyprivacy.txt",
+                description = "Gizlilik ve izleyici engelleme"
+            )
+        )
     }
 }

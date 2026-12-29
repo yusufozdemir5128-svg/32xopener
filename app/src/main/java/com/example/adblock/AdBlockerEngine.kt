@@ -258,7 +258,7 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
 
         private val DOMAIN_TOKEN_REGEX = Regex("^[a-z0-9.-]+\\.[a-z]{2,}$")
 
-        fun parseFilterList(rawText: String, maxDomains: Int = 60_000): Set<String> {
+        fun parseFilterList(rawText: String, maxDomains: Int = 85_000): Set<String> {
             val result = HashSet<String>()
             val lines = rawText.lineSequence()
             for (rawLine in lines) {

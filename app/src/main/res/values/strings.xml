@@ -157,4 +157,15 @@
     <string name="ctx_link_text_copied">Bağlantı metni kopyalandı</string>
     <string name="ctx_image_url_copied">Resim bağlantısı kopyalandı</string>
     <string name="popup_blocked_toast">Pop-up engellendi: %1$s</string>
+    <string name="tab_closed_undo_msg">%1$s kapatıldı</string>
+    <string name="tabs_closed_undo_msg">%1$d sekme kapatıldı</string>
+    <string name="undo_action">Geri Al</string>
+    <string name="tabs_undo_last_closed">Son kapatılanı geri al</string>
+    <string name="settings_remember_session">Oturumu Koru (Sekmeleri Hatırla)</string>
+    <string name="settings_remember_session_desc">Uygulamayı kapatıp açtığında açık sekmeleri geri yükler</string>
+    <string name="settings_auto_update_providers">Otomatik Liste Güncelleme</string>
+    <string name="settings_auto_update_providers_desc">Etkin reklam listelerini günde bir arka planda yeniler</string>
+    <string name="settings_presets_title">Hazır Listeler (Tek Dokunuş)</string>
+    <string name="settings_presets_added">Eklendi</string>
+    <string name="settings_providers_refresh_all">Tüm Listeleri Güncelle</string>
 </resources>

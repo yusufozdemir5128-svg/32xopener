@@ -7,6 +7,7 @@ import android.net.Uri
 import android.webkit.WebView
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.R
 import com.example.adblock.AdBlockerEngine
 import com.example.data.AdBlockProvider
 import com.example.data.AdBlockSettings
@@ -40,6 +41,7 @@ import kotlin.math.abs
 
 sealed interface BrowserUiEvent {
     data class ShowMessage(val message: String) : BrowserUiEvent
+    data class ShowUndoCloseTab(val message: String) : BrowserUiEvent
     data object RequestOpenTxtPicker : BrowserUiEvent
     data object RequestCreateTxtFile : BrowserUiEvent
     data object RequestOpenHtmlPicker : BrowserUiEvent
@@ -54,6 +56,12 @@ sealed interface BrowserUiEvent {
     data object ClearWebCache : BrowserUiEvent
     data object FocusOmnibox : BrowserUiEvent
 }
+
+private data class ClosedTabRecord(
+    val tab: BrowserTab,
+    val index: Int,
+    val tintColor: Int?
+)
 
 data class BookmarkDialogState(
     val existingLink: XopenerLink?,
@@ -97,6 +105,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     val darkMode: StateFlow<Boolean> = repository.darkMode
     val alwaysHttps: StateFlow<Boolean> = repository.alwaysHttps
     val bypassCopyRestrictions: StateFlow<Boolean> = repository.bypassCopyRestrictions
+    val rememberSession: StateFlow<Boolean> = repository.rememberSession
+    val autoUpdateProviders: StateFlow<Boolean> = repository.autoUpdateProviders
     val adBlockSettings: StateFlow<AdBlockSettings> = repository.adBlockSettings
     val adBlockProviders: StateFlow<List<AdBlockProvider>> = repository.adBlockProviders
 
@@ -135,6 +145,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     // Tracks previously active tabs so pressing Back returns to the prior site without closing the current tab
     private val tabHistoryStack = ArrayDeque<String>()
 
+    // Tracks recently closed tabs so the user can undo closing a tab or closing other tabs
+    private val closedTabsStack = ArrayDeque<List<ClosedTabRecord>>()
+
+    private val _canUndoClosedTab = MutableStateFlow(false)
+    val canUndoClosedTab: StateFlow<Boolean> = _canUndoClosedTab.asStateFlow()
+
     private val _events = MutableSharedFlow<BrowserUiEvent>(extraBufferCapacity = 32)
     val events: SharedFlow<BrowserUiEvent> = _events.asSharedFlow()
 
@@ -144,15 +160,79 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private var pendingSaveCopyEncrypted: Boolean = false
 
     private var lastPersistedBlockedCount = adBlocker.getTotalBlocked()
+    private var lastBlockedUiUpdateMs = 0L
 
     init {
         adBlocker.settings = repository.adBlockSettings.value
         adBlocker.customBlockedDomains = repository.loadMergedCustomBlockedDomains()
+        restoreSessionIfEnabled()
         viewModelScope.launch {
             repository.adBlockSettings.collect { settings ->
                 adBlocker.settings = settings
             }
         }
+        autoUpdateStaleProvidersIfEnabled()
+    }
+
+    private fun restoreSessionIfEnabled() {
+        if (!repository.rememberSession.value) return
+        val saved = repository.loadSession() ?: return
+        if (saved.tabs.isEmpty()) return
+        val restoredNonHome = saved.tabs
+            .filterNot { it.id == HOME_TAB_ID || it.isHome }
+            .map { it.copy(isLoading = false, progress = 100, pageBlockedCount = 0) }
+        val restoredTabs = listOf(homeTab) + restoredNonHome
+        _tabs.value = restoredTabs
+        restoredNonHome.forEach { tab ->
+            assignFallbackTint(tab.id, tab.url.ifBlank { tab.id })
+        }
+        val targetActive = if (restoredTabs.any { it.id == saved.activeTabId }) {
+            saved.activeTabId
+        } else {
+            HOME_TAB_ID
+        }
+        _activeTabId.value = targetActive
+        tabHistoryStack.clear()
+        saved.tabHistoryStack.forEach { id ->
+            if (id != targetActive && restoredTabs.any { it.id == id }) {
+                tabHistoryStack.addLast(id)
+            }
+        }
+    }
+
+    private fun persistSession() {
+        if (repository.rememberSession.value) {
+            repository.saveSession(_tabs.value, _activeTabId.value, tabHistoryStack.toList())
+        }
+    }
+
+    private fun autoUpdateStaleProvidersIfEnabled() {
+        if (!repository.autoUpdateProviders.value) return
+        viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            val staleThresholdMs = 24L * 60 * 60 * 1000
+            val stale = repository.adBlockProviders.value.filter {
+                it.enabled && (now - it.lastUpdatedAt > staleThresholdMs)
+            }
+            if (stale.isEmpty()) return@launch
+            var updatedCount = 0
+            stale.forEach { provider ->
+                val result = repository.addOrRefreshAdBlockProvider(
+                    provider.url,
+                    provider.name,
+                    existingId = provider.id
+                )
+                if (result.isSuccess) updatedCount++
+            }
+            if (updatedCount > 0) {
+                adBlocker.customBlockedDomains = repository.loadMergedCustomBlockedDomains()
+            }
+        }
+    }
+
+    override fun onCleared() {
+        persistSession()
+        super.onCleared()
     }
 
     private fun switchActiveTab(targetId: String) {
@@ -165,6 +245,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             tabHistoryStack.removeFirst()
         }
         _activeTabId.value = targetId
+        persistSession()
     }
 
     fun upgradeToHttpsIfEnabled(rawUrl: String): String {
@@ -223,6 +304,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
                 assignFallbackTint(active.id, resolved)
+                persistSession()
             }
             else -> _events.tryEmit(BrowserUiEvent.NavigateTab(active.id, resolved))
         }
@@ -264,6 +346,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         assignFallbackTint(tab.id, cleanUrl)
         if (makeActive) {
             switchActiveTab(tab.id)
+        } else {
+            persistSession()
         }
     }
 
@@ -286,11 +370,18 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun closeTab(tabId: String) {
         if (tabId == HOME_TAB_ID) return
+        val currentList = _tabs.value
+        val idx = currentList.indexOfFirst { it.id == tabId }
+        if (idx < 0) return
+        val tab = currentList[idx]
+        val tint = _tabTints.value[tabId]
+        pushClosedBatch(listOf(ClosedTabRecord(tab = tab, index = idx, tintColor = tint)))
+
         adBlocker.removeTab(tabId)
         tabHistoryStack.remove(tabId)
         _tabFavicons.update { it - tabId }
         _tabTints.update { it - tabId }
-        val remaining = _tabs.value.filterNot { it.id == tabId }
+        val remaining = currentList.filterNot { it.id == tabId }
         _tabs.value = remaining
         if (_activeTabId.value == tabId) {
             var nextId: String? = null
@@ -302,19 +393,72 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
             _activeTabId.value = nextId ?: remaining.lastOrNull()?.id ?: HOME_TAB_ID
         }
+        persistSession()
+        _events.tryEmit(
+            BrowserUiEvent.ShowUndoCloseTab(
+                getApplication<Application>().getString(R.string.tab_closed_undo_msg, tab.title)
+            )
+        )
     }
 
     fun closeOtherTabs() {
         val current = _activeTabId.value
-        val toRemove = _tabs.value.filter { !it.isHome && it.id != current }
-        toRemove.forEach {
-            adBlocker.removeTab(it.id)
-            tabHistoryStack.remove(it.id)
+        val currentList = _tabs.value
+        val records = currentList.mapIndexedNotNull { idx, tab ->
+            if (!tab.isHome && tab.id != current) {
+                ClosedTabRecord(tab = tab, index = idx, tintColor = _tabTints.value[tab.id])
+            } else null
         }
-        val keepIds = _tabs.value.filter { it.isHome || it.id == current }.map { it.id }.toSet()
+        if (records.isEmpty()) return
+        pushClosedBatch(records)
+
+        records.forEach { rec ->
+            adBlocker.removeTab(rec.tab.id)
+            tabHistoryStack.remove(rec.tab.id)
+        }
+        val keepIds = currentList.filter { it.isHome || it.id == current }.map { it.id }.toSet()
         _tabFavicons.update { map -> map.filterKeys { it in keepIds } }
         _tabTints.update { map -> map.filterKeys { it in keepIds } }
-        _tabs.value = _tabs.value.filter { it.isHome || it.id == current }
+        _tabs.value = currentList.filter { it.isHome || it.id == current }
+        persistSession()
+        _events.tryEmit(
+            BrowserUiEvent.ShowUndoCloseTab(
+                getApplication<Application>().getString(R.string.tabs_closed_undo_msg, records.size)
+            )
+        )
+    }
+
+    private fun pushClosedBatch(batch: List<ClosedTabRecord>) {
+        if (batch.isEmpty()) return
+        closedTabsStack.addLast(batch)
+        while (closedTabsStack.size > MAX_UNDO_CLOSED_STACK) {
+            closedTabsStack.removeFirst()
+        }
+        _canUndoClosedTab.value = true
+    }
+
+    fun undoCloseTab() {
+        val batch = closedTabsStack.removeLastOrNull() ?: return
+        _canUndoClosedTab.value = closedTabsStack.isNotEmpty()
+        val mutable = _tabs.value.toMutableList()
+        val newTints = _tabTints.value.toMutableMap()
+        var lastRestoredId: String? = null
+        batch.sortedBy { it.index }.forEach { rec ->
+            if (mutable.none { it.id == rec.tab.id }) {
+                val insertAt = rec.index.coerceIn(1, mutable.size)
+                mutable.add(insertAt, rec.tab.copy(isLoading = false, progress = 100))
+                if (rec.tintColor != null) {
+                    newTints[rec.tab.id] = rec.tintColor
+                } else {
+                    assignFallbackTint(rec.tab.id, rec.tab.url.ifBlank { rec.tab.id })
+                }
+                lastRestoredId = rec.tab.id
+            }
+        }
+        _tabTints.value = newTints
+        _tabs.value = mutable
+        lastRestoredId?.let { switchActiveTab(it) }
+        persistSession()
     }
 
     fun onTabPageStarted(tabId: String, url: String) {
@@ -339,19 +483,30 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun onTabProgressChanged(tabId: String, progress: Int) {
+        val currentTab = _tabs.value.firstOrNull { it.id == tabId } ?: return
+        val nextLoading = progress < 100
+        if (currentTab.isLoading == nextLoading &&
+            progress < 100 &&
+            progress > 15 &&
+            abs(currentTab.progress - progress) < 5
+        ) {
+            return
+        }
         val pageBlocked = adBlocker.getPageBlocked(tabId)
         _tabs.update { list ->
             list.map {
                 if (it.id == tabId) {
                     it.copy(
                         progress = progress,
-                        isLoading = progress < 100,
+                        isLoading = nextLoading,
                         pageBlockedCount = pageBlocked
                     )
                 } else it
             }
         }
-        refreshAdBlockStats()
+        if (progress >= 100) {
+            refreshAdBlockStats()
+        }
     }
 
     fun onTabPageFinished(tabId: String, url: String, title: String?, canBack: Boolean, canForward: Boolean) {
@@ -377,15 +532,23 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (!tabIsHome && !isHomeUrl(url)) {
             repository.recordHistoryVisit(url, title)
         }
+        persistSession()
         refreshAdBlockStats()
     }
 
     fun onTabTitleChanged(tabId: String, title: String?) {
         if (title.isNullOrBlank()) return
+        var changed = false
         _tabs.update { list ->
             list.map {
-                if (it.id == tabId && !it.isHome && !it.isNewTab) it.copy(title = title) else it
+                if (it.id == tabId && !it.isHome && !it.isNewTab && it.title != title) {
+                    changed = true
+                    it.copy(title = title)
+                } else it
             }
+        }
+        if (changed) {
+            persistSession()
         }
     }
 
@@ -441,14 +604,23 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun onRequestBlocked(tabId: String) {
-        val pageCount = adBlocker.getPageBlocked(tabId)
         val total = adBlocker.getTotalBlocked()
-        if (total - lastPersistedBlockedCount >= 5L) {
+        if (total - lastPersistedBlockedCount >= 10L) {
             lastPersistedBlockedCount = total
             repository.saveTotalBlockedPersisted(total)
         }
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - lastBlockedUiUpdateMs < 300L && !_showAdBlockSheet.value) {
+            return
+        }
+        lastBlockedUiUpdateMs = now
+        val pageCount = adBlocker.getPageBlocked(tabId)
         _tabs.update { list ->
-            list.map { if (it.id == tabId) it.copy(pageBlockedCount = pageCount) else it }
+            list.map {
+                if (it.id == tabId && it.pageBlockedCount != pageCount) {
+                    it.copy(pageBlockedCount = pageCount)
+                } else it
+            }
         }
         if (tabId == _activeTabId.value || _showAdBlockSheet.value) {
             _adBlockStats.value = AdBlockStats(
@@ -495,8 +667,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         when {
-            previousId != null -> _activeTabId.value = previousId
-            !active.isHome -> _activeTabId.value = HOME_TAB_ID
+            previousId != null -> {
+                _activeTabId.value = previousId
+                persistSession()
+            }
+            !active.isHome -> {
+                _activeTabId.value = HOME_TAB_ID
+                persistSession()
+            }
         }
     }
 
@@ -524,6 +702,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _tabs.update { list ->
             list.map { if (it.id == active.id) it.copy(isDesktopMode = next) else it }
         }
+        persistSession()
         _events.tryEmit(BrowserUiEvent.ToggleDesktopTab(active.id, next))
     }
 
@@ -538,6 +717,17 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun setBypassCopyRestrictions(enabled: Boolean) {
         repository.setBypassCopyRestrictions(enabled)
         reloadActiveIfWeb()
+    }
+
+    fun setRememberSession(enabled: Boolean) {
+        repository.setRememberSession(enabled)
+        if (enabled) {
+            persistSession()
+        }
+    }
+
+    fun setAutoUpdateProviders(enabled: Boolean) {
+        repository.setAutoUpdateProviders(enabled)
     }
 
     fun clearCache() {
@@ -691,6 +881,29 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     _events.tryEmit(BrowserUiEvent.ShowMessage("Güncellenemedi: ${err.localizedMessage ?: "hata"}"))
                 }
             _providerLoading.value = false
+        }
+    }
+
+    fun refreshAllAdBlockProviders() {
+        val current = repository.adBlockProviders.value
+        if (current.isEmpty()) return
+        viewModelScope.launch {
+            _providerLoading.value = true
+            var okCount = 0
+            var failCount = 0
+            current.forEach { provider ->
+                repository.addOrRefreshAdBlockProvider(provider.url, provider.name, existingId = provider.id)
+                    .onSuccess { okCount++ }
+                    .onFailure { failCount++ }
+            }
+            adBlocker.customBlockedDomains = repository.loadMergedCustomBlockedDomains()
+            _providerLoading.value = false
+            val msg = if (failCount == 0) {
+                "Tüm listeler güncellendi ($okCount)"
+            } else {
+                "$okCount liste güncellendi, $failCount başarısız oldu"
+            }
+            _events.tryEmit(BrowserUiEvent.ShowMessage(msg))
         }
     }
 
@@ -964,6 +1177,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     companion object {
         const val HOME_TAB_ID = "xopener_home_tab"
+        private const val MAX_UNDO_CLOSED_STACK = 20
 
         // Muted, tasteful dark-mode-friendly tint seeds so adjacent tabs always stay clearly distinct
         private val SUBTLE_DARK_TINT_PALETTE = intArrayOf(

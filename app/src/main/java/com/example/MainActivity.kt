@@ -1,7 +1,10 @@
 package com.example
 
 import android.content.Intent
+import android.hardware.display.DisplayManager
 import android.os.Bundle
+import android.view.Display
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -55,6 +58,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED)
+        requestHighRefreshRate()
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
@@ -107,9 +112,44 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        requestHighRefreshRate()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleViewIntent(intent)
+    }
+
+    private fun requestHighRefreshRate() {
+        runCatching {
+            val displayManager = getSystemService(DisplayManager::class.java) ?: return
+            val display = displayManager.getDisplay(Display.DEFAULT_DISPLAY) ?: return
+            val currentMode = display.mode
+            val bestMode = display.supportedModes
+                .filter {
+                    it.physicalWidth == currentMode.physicalWidth &&
+                        it.physicalHeight == currentMode.physicalHeight
+                }
+                .maxByOrNull { it.refreshRate }
+                ?: display.supportedModes.maxByOrNull { it.refreshRate }
+
+            val params = window.attributes
+            var changed = false
+            if (bestMode != null && bestMode.refreshRate >= 60f && params.preferredDisplayModeId != bestMode.modeId) {
+                params.preferredDisplayModeId = bestMode.modeId
+                changed = true
+            }
+            val targetHz = (bestMode?.refreshRate ?: 60f).coerceAtLeast(60f)
+            if (params.preferredRefreshRate != targetHz) {
+                params.preferredRefreshRate = targetHz
+                changed = true
+            }
+            if (changed) {
+                window.attributes = params
+            }
+        }
     }
 
     private fun handleViewIntent(intent: Intent?) {

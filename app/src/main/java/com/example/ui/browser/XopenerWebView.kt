@@ -124,7 +124,12 @@ fun createConfiguredWebView(
     onMessage: (String) -> Unit
 ): WebView {
     val webView = WebView(context)
+    webView.setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null)
+    webView.overScrollMode = android.view.View.OVER_SCROLL_IF_CONTENT_SCROLLS
     webView.setBackgroundColor(Color.parseColor(if (darkMode) "#121212" else "#F4F5F8"))
+    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+        webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+    }
 
     val settings = webView.settings
     settings.javaScriptEnabled = true
@@ -140,6 +145,7 @@ fun createConfiguredWebView(
     settings.javaScriptCanOpenWindowsAutomatically = true
     settings.setSupportMultipleWindows(true)
     settings.mediaPlaybackRequiresUserGesture = true
+    settings.setNeedInitialFocus(false)
     settings.allowFileAccess = false
     settings.allowContentAccess = false
     settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
