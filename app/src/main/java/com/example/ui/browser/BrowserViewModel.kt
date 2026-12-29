@@ -161,6 +161,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     private var lastPersistedBlockedCount = adBlocker.getTotalBlocked()
     private var lastBlockedUiUpdateMs = 0L
+    private var pendingXopenerPush = false
+    private var pendingForcePushEmpty = false
 
     init {
         adBlocker.settings = repository.adBlockSettings.value
@@ -246,6 +248,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
         _activeTabId.value = targetId
         persistSession()
+        flushPendingXopenerPushIfHome(targetId)
+    }
+
+    private fun flushPendingXopenerPushIfHome(targetId: String) {
+        if (targetId == HOME_TAB_ID && pendingXopenerPush) {
+            val force = pendingForcePushEmpty
+            pendingXopenerPush = false
+            pendingForcePushEmpty = false
+            pushCurrentDataToXopener(forcePushEmpty = force)
+        }
     }
 
     fun upgradeToHttpsIfEnabled(rawUrl: String): String {
@@ -391,7 +403,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     nextId = candidate
                 }
             }
-            _activeTabId.value = nextId ?: remaining.lastOrNull()?.id ?: HOME_TAB_ID
+            val nextActive = nextId ?: remaining.lastOrNull()?.id ?: HOME_TAB_ID
+            _activeTabId.value = nextActive
+            flushPendingXopenerPushIfHome(nextActive)
         }
         persistSession()
         _events.tryEmit(
@@ -670,10 +684,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             previousId != null -> {
                 _activeTabId.value = previousId
                 persistSession()
+                flushPendingXopenerPushIfHome(previousId)
             }
             !active.isHome -> {
                 _activeTabId.value = HOME_TAB_ID
                 persistSession()
+                flushPendingXopenerPushIfHome(HOME_TAB_ID)
             }
         }
     }
@@ -776,7 +792,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             val result = repository.addOrUpdateBookmark(name, url, catalogId, site, previousUrl)
             result.onSuccess { info ->
-                pushCurrentDataToXopener()
+                pushCurrentDataToXopener(forcePushEmpty = false)
+                if (_activeTabId.value != HOME_TAB_ID) {
+                    pendingXopenerPush = true
+                }
                 _bookmarkSheet.value = null
                 val msg = if (previousUrl != null) {
                     "Yer imi güncellendi (${info.fileName})"
@@ -793,7 +812,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun deleteBookmark(url: String) {
         viewModelScope.launch {
             repository.deleteBookmark(url).onSuccess {
-                pushCurrentDataToXopener()
+                pushCurrentDataToXopener(forcePushEmpty = true)
+                if (_activeTabId.value != HOME_TAB_ID) {
+                    pendingXopenerPush = true
+                    pendingForcePushEmpty = true
+                }
                 _bookmarkSheet.value = null
                 _events.tryEmit(BrowserUiEvent.ShowMessage("Yer imi silindi"))
             }.onFailure { err ->
@@ -805,7 +828,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun createCatalog(id: String, name: String, onCreated: (String) -> Unit) {
         viewModelScope.launch {
             repository.createCatalog(id, name).onSuccess { cat ->
-                pushCurrentDataToXopener()
+                pushCurrentDataToXopener(forcePushEmpty = false)
+                if (_activeTabId.value != HOME_TAB_ID) {
+                    pendingXopenerPush = true
+                }
                 onCreated(cat.id)
                 _events.tryEmit(BrowserUiEvent.ShowMessage("Katalog eklendi: ${cat.name}"))
             }.onFailure { err ->
@@ -1137,10 +1163,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun pushCurrentDataToXopener() {
+    fun pushCurrentDataToXopener(forcePushEmpty: Boolean = false) {
         val plain = repository.getCurrentPlainText()
         val info = repository.syncInfo.value
-        if (plain.isEmpty() && !info.isExternalLinked && info.linkCount == 0 && info.catalogCount == 0) {
+        if (!forcePushEmpty && plain.isEmpty() && !info.isExternalLinked && info.linkCount == 0 && info.catalogCount == 0) {
             return
         }
         val js = "window.__xopenerApplyFromNative && window.__xopenerApplyFromNative(" +
