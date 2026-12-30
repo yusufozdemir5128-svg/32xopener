@@ -1,11 +1,14 @@
 package com.example.downloads
 
 import android.app.DownloadManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.database.Cursor
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
+import android.provider.MediaStore
 import android.webkit.CookieManager
 import android.webkit.MimeTypeMap
 import android.webkit.URLUtil
@@ -17,8 +20,10 @@ import androidx.media3.exoplayer.offline.Download
 import androidx.media3.exoplayer.offline.DownloadRequest
 import androidx.media3.exoplayer.offline.DownloadService
 import com.example.R
+import android.provider.DocumentsContract
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,11 +35,13 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.File
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 @OptIn(UnstableApi::class)
 class XopenerDownloadManager(private val context: Context) {
@@ -46,6 +53,7 @@ class XopenerDownloadManager(private val context: Context) {
 
     private val _downloads = MutableStateFlow(loadPersistedRecords())
     val downloads: StateFlow<List<DownloadRecord>> = _downloads.asStateFlow()
+    private val activeSafJobs = ConcurrentHashMap<String, Job>()
 
     init {
         startProgressPoller()
@@ -70,9 +78,11 @@ class XopenerDownloadManager(private val context: Context) {
         mimeType: String? = null,
         suggestedTitle: String? = null,
         referer: String? = null,
-        streamType: MediaStreamType? = null
+        streamType: MediaStreamType? = null,
+        customFileName: String? = null,
+        targetTreeUri: String? = null
     ): Result<DownloadRecord> {
-        val cleanUrl = url.trim()
+        val cleanUrl = url.trim().replace(" ", "%20")
         if (!cleanUrl.startsWith("http://") && !cleanUrl.startsWith("https://")) {
             return Result.failure(IllegalArgumentException(appContext.getString(R.string.downloads_open_failed)))
         }
@@ -88,10 +98,10 @@ class XopenerDownloadManager(private val context: Context) {
             ?: streamType?.mimeType
             ?: "application/octet-stream"
 
-        var fileName = URLUtil.guessFileName(cleanUrl, contentDisposition, resolvedMime)
-            .replace(Regex("[^a-zA-Z0-9._\\-\\sğüşöçıİĞÜŞÖÇ]"), "_")
-            .trim()
-            .take(100)
+        val baseFileName = customFileName?.trim()?.takeIf { it.isNotBlank() }
+            ?: URLUtil.guessFileName(cleanUrl, contentDisposition, resolvedMime)
+
+        var fileName = sanitizeFileName(baseFileName)
         if (fileName.isBlank()) {
             val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(resolvedMime)
                 ?: streamType?.defaultExt?.removePrefix(".")
@@ -99,9 +109,25 @@ class XopenerDownloadManager(private val context: Context) {
             fileName = "xopener_${System.currentTimeMillis()}.$ext"
         }
 
-        val displayTitle = suggestedTitle?.trim()?.takeIf { it.isNotBlank() } ?: fileName
+        val displayTitle = customFileName?.trim()?.takeIf { it.isNotBlank() }
+            ?: suggestedTitle?.trim()?.takeIf { it.isNotBlank() }
+            ?: fileName
 
-        return runCatching {
+        // If user selected a custom SAF folder (default or per-download), stream directly via SAF
+        if (!targetTreeUri.isNullOrBlank()) {
+            return enqueueSafCustomDownload(
+                url = cleanUrl,
+                fileName = fileName,
+                displayTitle = displayTitle,
+                mimeType = resolvedMime,
+                treeUriStr = targetTreeUri,
+                userAgent = userAgent,
+                referer = referer,
+                streamType = streamType
+            )
+        }
+
+        val systemAttempt = runCatching {
             val request = DownloadManager.Request(cleanUrl.toUri()).apply {
                 setTitle(displayTitle)
                 setDescription(appContext.getString(R.string.downloads_status_downloading))
@@ -110,6 +136,7 @@ class XopenerDownloadManager(private val context: Context) {
                 setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
                 setAllowedOverMetered(true)
                 setAllowedOverRoaming(true)
+                addRequestHeader("Accept", "*/*")
                 runCatching {
                     val cookies = CookieManager.getInstance().getCookie(cleanUrl)
                     if (!cookies.isNullOrBlank()) addRequestHeader("Cookie", cookies)
@@ -132,12 +159,358 @@ class XopenerDownloadManager(private val context: Context) {
             prependRecord(record)
             record
         }
+        if (systemAttempt.isSuccess) return systemAttempt
+
+        // Fallback: direct HttpURLConnection download into MediaStore.Downloads / public Downloads
+        return enqueueDirectHttpFallbackDownload(
+            url = cleanUrl,
+            fileName = fileName,
+            displayTitle = displayTitle,
+            mimeType = resolvedMime,
+            userAgent = userAgent,
+            referer = referer,
+            streamType = streamType
+        )
+    }
+
+    private fun enqueueDirectHttpFallbackDownload(
+        url: String,
+        fileName: String,
+        displayTitle: String,
+        mimeType: String,
+        userAgent: String?,
+        referer: String?,
+        streamType: MediaStreamType?
+    ): Result<DownloadRecord> {
+        return runCatching {
+            val outUri: Uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                    put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                appContext.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: error("İndirilenler klasöründe dosya oluşturulamadı")
+            } else {
+                val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                downloadsDir.mkdirs()
+                Uri.fromFile(File(downloadsDir, fileName))
+            }
+
+            val record = DownloadRecord(
+                title = displayTitle,
+                url = url,
+                fileName = fileName,
+                mimeType = mimeType,
+                backend = DownloadBackend.SAF_CUSTOM,
+                status = DownloadStatus.DOWNLOADING,
+                streamType = streamType,
+                localUri = outUri.toString(),
+                referer = referer
+            )
+            prependRecord(record)
+
+            val job = scope.launch {
+                var conn: HttpURLConnection? = null
+                try {
+                    val cookies = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
+                    conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 15_000
+                        readTimeout = 30_000
+                        instanceFollowRedirects = true
+                        setRequestProperty("Accept", "*/*")
+                        if (!userAgent.isNullOrBlank()) setRequestProperty("User-Agent", userAgent)
+                        if (!cookies.isNullOrBlank()) setRequestProperty("Cookie", cookies)
+                        if (!referer.isNullOrBlank()) setRequestProperty("Referer", referer)
+                    }
+                    val total = conn.contentLengthLong
+                    var downloaded = 0L
+                    var lastEmitMs = 0L
+                    conn.inputStream.use { input ->
+                        val out = appContext.contentResolver.openOutputStream(outUri, "w")
+                            ?: error("Dosya yazma akışı açılamadı")
+                        out.use { output ->
+                            val buf = ByteArray(16 * 1024)
+                            while (isActive) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                output.write(buf, 0, read)
+                                downloaded += read
+                                val now = System.currentTimeMillis()
+                                if (now - lastEmitMs >= 350L) {
+                                    lastEmitMs = now
+                                    val pct = if (total > 0L) {
+                                        ((downloaded * 100L) / total).toInt().coerceIn(0, 99)
+                                    } else 0
+                                    updateRecord(record.id) {
+                                        it.copy(
+                                            status = DownloadStatus.DOWNLOADING,
+                                            bytesDownloaded = downloaded,
+                                            totalBytes = total,
+                                            progressPercent = pct
+                                        )
+                                    }
+                                }
+                            }
+                            output.flush()
+                        }
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                        appContext.contentResolver.update(outUri, done, null, null)
+                    }
+                    updateRecord(record.id) {
+                        it.copy(
+                            status = if (isActive) DownloadStatus.COMPLETED else DownloadStatus.PAUSED,
+                            bytesDownloaded = downloaded,
+                            totalBytes = if (total > 0L) total else downloaded,
+                            progressPercent = if (isActive) 100 else it.progressPercent
+                        )
+                    }
+                } catch (t: Throwable) {
+                    if (t is kotlinx.coroutines.CancellationException) {
+                        updateRecord(record.id) { it.copy(status = DownloadStatus.PAUSED) }
+                    } else {
+                        runCatching { appContext.contentResolver.delete(outUri, null, null) }
+                        updateRecord(record.id) {
+                            it.copy(
+                                status = DownloadStatus.FAILED,
+                                errorMessage = t.localizedMessage ?: "İndirme hatası"
+                            )
+                        }
+                    }
+                } finally {
+                    conn?.disconnect()
+                    activeSafJobs.remove(record.id)
+                }
+            }
+            activeSafJobs[record.id] = job
+            record
+        }
+    }
+
+    private fun enqueueSafCustomDownload(
+        url: String,
+        fileName: String,
+        displayTitle: String,
+        mimeType: String,
+        treeUriStr: String,
+        userAgent: String?,
+        referer: String?,
+        streamType: MediaStreamType?
+    ): Result<DownloadRecord> {
+        return runCatching {
+            val treeUri = Uri.parse(treeUriStr)
+            val docId = DocumentsContract.getTreeDocumentId(treeUri)
+            val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+            val createdUri = DocumentsContract.createDocument(
+                appContext.contentResolver,
+                parentDocUri,
+                mimeType,
+                fileName
+            ) ?: error("Hedef klasörde dosya oluşturulamadı")
+
+            val record = DownloadRecord(
+                title = displayTitle,
+                url = url,
+                fileName = fileName,
+                mimeType = mimeType,
+                backend = DownloadBackend.SAF_CUSTOM,
+                status = DownloadStatus.DOWNLOADING,
+                streamType = streamType,
+                localUri = createdUri.toString(),
+                referer = referer
+            )
+            prependRecord(record)
+
+            val job = scope.launch {
+                var conn: HttpURLConnection? = null
+                try {
+                    val cookies = runCatching { CookieManager.getInstance().getCookie(url) }.getOrNull()
+                    conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 15_000
+                        readTimeout = 30_000
+                        instanceFollowRedirects = true
+                        if (!userAgent.isNullOrBlank()) setRequestProperty("User-Agent", userAgent)
+                        if (!cookies.isNullOrBlank()) setRequestProperty("Cookie", cookies)
+                        if (!referer.isNullOrBlank()) setRequestProperty("Referer", referer)
+                    }
+                    val total = conn.contentLengthLong
+                    var downloaded = 0L
+                    var lastEmitMs = 0L
+                    conn.inputStream.use { input ->
+                        val out = appContext.contentResolver.openOutputStream(createdUri, "w")
+                            ?: error("Dosya yazma akışı açılamadı")
+                        out.use { output ->
+                            val buf = ByteArray(16 * 1024)
+                            while (isActive) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                output.write(buf, 0, read)
+                                downloaded += read
+                                val now = System.currentTimeMillis()
+                                if (now - lastEmitMs >= 350L) {
+                                    lastEmitMs = now
+                                    val pct = if (total > 0L) {
+                                        ((downloaded * 100L) / total).toInt().coerceIn(0, 99)
+                                    } else 0
+                                    updateRecord(record.id) {
+                                        it.copy(
+                                            status = DownloadStatus.DOWNLOADING,
+                                            bytesDownloaded = downloaded,
+                                            totalBytes = total,
+                                            progressPercent = pct
+                                        )
+                                    }
+                                }
+                            }
+                            output.flush()
+                        }
+                    }
+                    if (!isActive) {
+                        updateRecord(record.id) { it.copy(status = DownloadStatus.PAUSED) }
+                    } else {
+                        updateRecord(record.id) {
+                            it.copy(
+                                status = DownloadStatus.COMPLETED,
+                                bytesDownloaded = downloaded,
+                                totalBytes = if (total > 0L) total else downloaded,
+                                progressPercent = 100
+                            )
+                        }
+                    }
+                } catch (t: Throwable) {
+                    if (t is kotlinx.coroutines.CancellationException) {
+                        updateRecord(record.id) { it.copy(status = DownloadStatus.PAUSED) }
+                    } else {
+                        runCatching { DocumentsContract.deleteDocument(appContext.contentResolver, createdUri) }
+                        updateRecord(record.id) {
+                            it.copy(
+                                status = DownloadStatus.FAILED,
+                                errorMessage = t.localizedMessage ?: "İndirme hatası"
+                            )
+                        }
+                    }
+                } finally {
+                    conn?.disconnect()
+                    activeSafJobs.remove(record.id)
+                }
+            }
+            activeSafJobs[record.id] = job
+            record
+        }
+    }
+
+    /**
+     * Saves a staged local temp file (from blob:/data: browser downloads) to either the
+     * user's chosen SAF folder or the system Downloads directory.
+     */
+    fun enqueueStagedFileDownload(
+        tempFilePath: String,
+        fileName: String,
+        mimeType: String,
+        targetTreeUri: String?
+    ): Result<DownloadRecord> {
+        val tempFile = File(tempFilePath)
+        if (!tempFile.exists() || tempFile.length() == 0L) {
+            return Result.failure(IllegalArgumentException(appContext.getString(R.string.downloads_open_failed)))
+        }
+        val resolvedMime = mimeType.takeIf { it.isNotBlank() && it != "application/octet-stream" }
+            ?: guessMimeFromUrl(fileName)
+            ?: "application/octet-stream"
+        val cleanName = sanitizeFileName(fileName).ifBlank {
+            val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(resolvedMime) ?: "bin"
+            "xopener_${System.currentTimeMillis()}.$ext"
+        }
+        val fileSize = tempFile.length()
+
+        return runCatching {
+            val outUri: Uri = if (!targetTreeUri.isNullOrBlank()) {
+                val treeUri = Uri.parse(targetTreeUri)
+                val docId = DocumentsContract.getTreeDocumentId(treeUri)
+                val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                DocumentsContract.createDocument(
+                    appContext.contentResolver,
+                    parentDocUri,
+                    resolvedMime,
+                    cleanName
+                ) ?: error("Hedef klasörde dosya oluşturulamadı")
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, cleanName)
+                    put(MediaStore.Downloads.MIME_TYPE, resolvedMime)
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val inserted = appContext.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: error("İndirilenler klasöründe dosya oluşturulamadı")
+                inserted
+            } else {
+                val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                downloadsDir.mkdirs()
+                val dest = File(downloadsDir, cleanName)
+                tempFile.copyTo(dest, overwrite = true)
+                tempFile.delete()
+                Uri.fromFile(dest)
+            }
+
+            if (!targetTreeUri.isNullOrBlank() || Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                tempFile.inputStream().use { input ->
+                    val out = appContext.contentResolver.openOutputStream(outUri, "w")
+                        ?: error("Dosya yazma akışı açılamadı")
+                    out.use { output ->
+                        input.copyTo(output)
+                        output.flush()
+                    }
+                }
+                if (targetTreeUri.isNullOrBlank() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val done = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                    appContext.contentResolver.update(outUri, done, null, null)
+                }
+                tempFile.delete()
+            }
+
+            val record = DownloadRecord(
+                title = cleanName,
+                url = "blob://saved/$cleanName",
+                fileName = cleanName,
+                mimeType = resolvedMime,
+                backend = DownloadBackend.SAF_CUSTOM,
+                status = DownloadStatus.COMPLETED,
+                bytesDownloaded = fileSize,
+                totalBytes = fileSize,
+                progressPercent = 100,
+                localUri = outUri.toString()
+            )
+            prependRecord(record)
+            record
+        }
+    }
+
+    fun sanitizeFileName(raw: String): String {
+        return raw.replace(Regex("[^a-zA-Z0-9._\\-\\sğüşöçıİĞÜŞÖÇ]"), "_")
+            .trim()
+            .take(100)
+    }
+
+    fun suggestFileName(url: String, contentDisposition: String?, mimeType: String?): String {
+        val resolvedMime = mimeType?.takeIf { it.isNotBlank() && it != "application/octet-stream" }
+            ?: guessMimeFromUrl(url)
+            ?: "application/octet-stream"
+        val guessed = sanitizeFileName(URLUtil.guessFileName(url, contentDisposition, resolvedMime))
+        return guessed.ifBlank {
+            val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(resolvedMime) ?: "bin"
+            "xopener_${System.currentTimeMillis()}.$ext"
+        }
     }
 
     fun enqueueMediaStream(
         media: DetectedMedia,
         pageTitle: String? = null,
         userAgent: String? = null,
+        customFileName: String? = null,
+        targetTreeUri: String? = null,
         onResult: (Result<DownloadRecord>) -> Unit
     ) {
         if (MediaStreamDetector.isYouTubeUrl(media.url) || MediaStreamDetector.isYouTubeUrl(media.pageUrl)) {
@@ -149,23 +522,25 @@ class XopenerDownloadManager(private val context: Context) {
             return
         }
 
-        val cleanTitle = pageTitle?.trim()?.takeIf { it.isNotBlank() && it.length <= 80 }
+        val cleanTitle = customFileName?.trim()?.takeIf { it.isNotBlank() }
+            ?: pageTitle?.trim()?.takeIf { it.isNotBlank() && it.length <= 80 }
             ?: media.title.ifBlank { "video" }
 
         if (media.type == MediaStreamType.MP4) {
-            val safeName = cleanTitle
-                .replace(Regex("[^a-zA-Z0-9._\\-\\sğüşöçıİĞÜŞÖÇ]"), "_")
-                .trim()
-                .take(70)
+            val safeName = sanitizeFileName(cleanTitle)
+                .removeSuffix(".mp4")
+                .take(75)
                 .ifBlank { "video" }
             val result = enqueueDirectDownload(
                 url = media.url,
                 userAgent = userAgent,
                 contentDisposition = "attachment; filename=\"$safeName.mp4\"",
                 mimeType = "video/mp4",
-                suggestedTitle = "$cleanTitle.mp4",
+                suggestedTitle = "$safeName.mp4",
                 referer = media.pageUrl.takeIf { it.isNotBlank() },
-                streamType = MediaStreamType.MP4
+                streamType = MediaStreamType.MP4,
+                customFileName = "$safeName.mp4",
+                targetTreeUri = targetTreeUri
             )
             onResult(result)
             return
@@ -281,6 +656,9 @@ class XopenerDownloadManager(private val context: Context) {
                 )
                 updateRecord(record.id) { it.copy(status = DownloadStatus.PAUSED) }
             }
+        } else if (record.backend == DownloadBackend.SAF_CUSTOM) {
+            activeSafJobs.remove(record.id)?.cancel()
+            updateRecord(record.id) { it.copy(status = DownloadStatus.PAUSED) }
         }
     }
 
@@ -316,6 +694,12 @@ class XopenerDownloadManager(private val context: Context) {
                             /* foreground = */ false
                         )
                     }
+                }
+            }
+            DownloadBackend.SAF_CUSTOM -> {
+                activeSafJobs.remove(record.id)?.cancel()
+                record.localUri?.let { uriStr ->
+                    runCatching { DocumentsContract.deleteDocument(appContext.contentResolver, Uri.parse(uriStr)) }
                 }
             }
         }
@@ -475,6 +859,7 @@ class XopenerDownloadManager(private val context: Context) {
                     if (nextRec != rec) changed = true
                     nextRec
                 }
+                DownloadBackend.SAF_CUSTOM -> rec
             }
         }
 

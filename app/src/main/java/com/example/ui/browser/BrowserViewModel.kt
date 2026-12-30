@@ -16,10 +16,14 @@ import com.example.data.BrowserTab
 import com.example.data.CustomHtmlInfo
 import com.example.data.HistoryEntry
 import com.example.data.HtmlBridgeMapping
+import com.example.data.PendingWebPermissionPrompt
+import com.example.data.SitePermissionDecision
+import com.example.data.SitePermissionType
 import com.example.data.SyncInfo
 import com.example.data.WebContextMenuState
 import com.example.data.XOPENER_HOME_URL
 import com.example.data.XOPENER_ORIGIN
+import com.example.data.XopenerBackupManager
 import com.example.data.XopenerDocument
 import com.example.data.XopenerHtmlManager
 import com.example.data.XopenerLink
@@ -31,11 +35,21 @@ import com.example.downloads.DownloadRecord
 import com.example.downloads.LocalViewerTarget
 import com.example.downloads.MediaStreamDetector
 import com.example.downloads.MediaStreamType
+import com.example.downloads.PendingDownloadRequest
 import com.example.downloads.XopenerDownloadManager
+import com.example.vpn.PendingVpnImport
 import com.example.vpn.WireGuardUiState
 import com.example.vpn.WireGuardVpnManager
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import android.util.Base64
+import android.webkit.CookieManager
+import android.webkit.GeolocationPermissions
+import android.webkit.MimeTypeMap
+import android.webkit.PermissionRequest
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -77,6 +91,12 @@ sealed interface BrowserUiEvent {
     data object RequestImportVpnConfig : BrowserUiEvent
     data object RequestNotificationPermission : BrowserUiEvent
     data object RequestVpnConnectPermission : BrowserUiEvent
+    data object RequestPickDefaultDownloadFolder : BrowserUiEvent
+    data object RequestPickPerDownloadFolder : BrowserUiEvent
+    data object RequestPickVideoPlayerFolder : BrowserUiEvent
+    data class RequestAndroidPermissions(val permissions: List<String>) : BrowserUiEvent
+    data object RequestExportSettingsBackup : BrowserUiEvent
+    data object RequestImportSettingsBackup : BrowserUiEvent
 }
 
 private data class ClosedTabRecord(
@@ -191,6 +211,59 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val _localViewerTarget = MutableStateFlow<LocalViewerTarget?>(null)
     val localViewerTarget: StateFlow<LocalViewerTarget?> = _localViewerTarget.asStateFlow()
 
+    val hideVideoDetector: StateFlow<Boolean> = repository.hideVideoDetector
+    val hideVideoPlayer: StateFlow<Boolean> = repository.hideVideoPlayer
+    val hideAllMode: StateFlow<Boolean> = repository.hideAllMode
+    val askBeforeDownload: StateFlow<Boolean> = repository.askBeforeDownload
+    val defaultDownloadTreeUri: StateFlow<String?> = repository.defaultDownloadTreeUri
+    val defaultDownloadFolderName: StateFlow<String> = repository.defaultDownloadFolderName
+    val videoPlayerFolderUri: StateFlow<String?> = repository.videoPlayerFolderUri
+    val videoPlayerFolderName: StateFlow<String> = repository.videoPlayerFolderName
+
+    private val _showHiddenPrivacyScreen = MutableStateFlow(false)
+    val showHiddenPrivacyScreen: StateFlow<Boolean> = _showHiddenPrivacyScreen.asStateFlow()
+
+    fun isVideoDetectorEffectivelyHidden(): Boolean =
+        repository.hideVideoDetector.value
+
+    fun isVideoPlayerEffectivelyHidden(): Boolean =
+        repository.hideAllMode.value || repository.hideVideoPlayer.value
+
+    private val _pendingDownload = MutableStateFlow<PendingDownloadRequest?>(null)
+    val pendingDownload: StateFlow<PendingDownloadRequest?> = _pendingDownload.asStateFlow()
+
+    private val _pendingVpnImport = MutableStateFlow<PendingVpnImport?>(null)
+    val pendingVpnImport: StateFlow<PendingVpnImport?> = _pendingVpnImport.asStateFlow()
+
+    private val _videoPlayerActive = MutableStateFlow(false)
+    val videoPlayerActive: StateFlow<Boolean> = _videoPlayerActive.asStateFlow()
+
+    private val _videoPlayerItems = MutableStateFlow<List<GalleryVideoItem>>(emptyList())
+    val videoPlayerItems: StateFlow<List<GalleryVideoItem>> = _videoPlayerItems.asStateFlow()
+
+    private val _videoPlayerWatchedKeys = MutableStateFlow<Set<String>>(emptySet())
+    val videoPlayerWatchedKeys: StateFlow<Set<String>> = _videoPlayerWatchedKeys.asStateFlow()
+
+    private val _videoPlayerLoading = MutableStateFlow(false)
+    val videoPlayerLoading: StateFlow<Boolean> = _videoPlayerLoading.asStateFlow()
+
+    private val _pendingWebPermissionPrompt = MutableStateFlow<PendingWebPermissionPrompt?>(null)
+    val pendingWebPermissionPrompt: StateFlow<PendingWebPermissionPrompt?> = _pendingWebPermissionPrompt.asStateFlow()
+
+    private val _sitePermissionVersion = MutableStateFlow(0)
+    val sitePermissionVersion: StateFlow<Int> = _sitePermissionVersion.asStateFlow()
+
+    private val _popupWebView = MutableStateFlow<WebView?>(null)
+    val popupWebView: StateFlow<WebView?> = _popupWebView.asStateFlow()
+
+    private var pendingPermissionRequest: PermissionRequest? = null
+    private var pendingPermissionHost: String? = null
+    private var pendingPermissionTypes: List<SitePermissionType> = emptyList()
+    private var pendingGeoOrigin: String? = null
+    private var pendingGeoHost: String? = null
+    private var pendingGeoCallback: GeolocationPermissions.Callback? = null
+    private var pendingOsPermissionCallback: ((Map<String, Boolean>) -> Unit)? = null
+
     // Tracks previously active tabs so pressing Back returns to the prior site without closing the current tab
     private val tabHistoryStack = ArrayDeque<String>()
 
@@ -244,10 +317,29 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         } else {
             HOME_TAB_ID
         }
-        _activeTabId.value = targetActive
+        if (repository.hideAllMode.value && targetActive == HOME_TAB_ID) {
+            val firstWeb = restoredNonHome.firstOrNull()
+            if (firstWeb != null) {
+                _activeTabId.value = firstWeb.id
+            } else {
+                val googleTab = BrowserTab(
+                    url = GOOGLE_HOME_URL,
+                    title = "Google",
+                    isHome = false,
+                    isNewTab = false,
+                    isLoading = true,
+                    progress = 10
+                )
+                _tabs.value = restoredTabs + googleTab
+                assignFallbackTint(googleTab.id, GOOGLE_HOME_URL)
+                _activeTabId.value = googleTab.id
+            }
+        } else {
+            _activeTabId.value = targetActive
+        }
         tabHistoryStack.clear()
         saved.tabHistoryStack.forEach { id ->
-            if (id != targetActive && restoredTabs.any { it.id == id }) {
+            if (id != _activeTabId.value && restoredTabs.any { it.id == id }) {
                 tabHistoryStack.addLast(id)
             }
         }
@@ -374,6 +466,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun openBlankNewTab() {
+        if (repository.hideAllMode.value) {
+            openNewTab(GOOGLE_HOME_URL, makeActive = true)
+            _showTabsSheet.value = false
+            return
+        }
         val tab = BrowserTab(
             url = "",
             title = "Yeni Sekme",
@@ -398,7 +495,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (!lower.startsWith("http://") && !lower.startsWith("https://")) return
 
         if (isHomeUrl(cleanUrl)) {
-            if (makeActive) switchActiveTab(HOME_TAB_ID)
+            if (makeActive) openHomeTab()
             return
         }
 
@@ -432,7 +529,16 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun openHomeTab() {
-        switchActiveTab(HOME_TAB_ID)
+        if (repository.hideAllMode.value) {
+            val active = getActiveTab()
+            if (!active.isHome && !active.isNewTab) {
+                _events.tryEmit(BrowserUiEvent.NavigateTab(active.id, GOOGLE_HOME_URL))
+            } else {
+                openNewTab(GOOGLE_HOME_URL, makeActive = true)
+            }
+        } else {
+            switchActiveTab(HOME_TAB_ID)
+        }
         _showTabsSheet.value = false
     }
 
@@ -450,7 +556,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (idx < 0) return
         val tab = currentList[idx]
         val tint = _tabTints.value[tabId]
-        pushClosedBatch(listOf(ClosedTabRecord(tab = tab.copy(isAudioPlaying = false), index = idx, tintColor = tint)))
+        if (!tab.isNewTab && tab.url.isNotBlank() && tab.url != "about:blank") {
+            pushClosedBatch(listOf(ClosedTabRecord(tab = tab.copy(isAudioPlaying = false), index = idx, tintColor = tint)))
+        }
 
         adBlocker.removeTab(tabId)
         tabPlayingFrames.remove(tabId)
@@ -462,8 +570,22 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _tabs.value = remaining
         if (_activeTabId.value == tabId) {
             val nextActive = pickNextTabAfterClose(currentList, tab, idx, remaining)
-            _activeTabId.value = nextActive
-            flushPendingXopenerPushIfHome(nextActive)
+            if (repository.hideAllMode.value && nextActive == HOME_TAB_ID) {
+                val googleTab = BrowserTab(
+                    url = GOOGLE_HOME_URL,
+                    title = "Google",
+                    isHome = false,
+                    isNewTab = false,
+                    isLoading = true,
+                    progress = 10
+                )
+                _tabs.value = remaining + googleTab
+                assignFallbackTint(googleTab.id, GOOGLE_HOME_URL)
+                _activeTabId.value = googleTab.id
+            } else {
+                _activeTabId.value = nextActive
+                flushPendingXopenerPushIfHome(nextActive)
+            }
         }
         persistSession()
     }
@@ -507,7 +629,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             } else null
         }
         if (records.isEmpty()) return
-        pushClosedBatch(records)
+        val undoableRecords = records.filter { rec ->
+            !rec.tab.isNewTab && rec.tab.url.isNotBlank() && rec.tab.url != "about:blank"
+        }
+        if (undoableRecords.isNotEmpty()) {
+            pushClosedBatch(undoableRecords)
+        }
 
         records.forEach { rec ->
             adBlocker.removeTab(rec.tab.id)
@@ -815,15 +942,23 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }
         }
         when {
-            previousId != null -> {
+            previousId != null && !(repository.hideAllMode.value && previousId == HOME_TAB_ID) -> {
                 _activeTabId.value = previousId
                 persistSession()
                 flushPendingXopenerPushIfHome(previousId)
             }
             !active.isHome -> {
-                _activeTabId.value = HOME_TAB_ID
-                persistSession()
-                flushPendingXopenerPushIfHome(HOME_TAB_ID)
+                if (repository.hideAllMode.value) {
+                    val fallbackWeb = currentTabs.firstOrNull { !it.isHome && it.id != active.id }
+                    if (fallbackWeb != null) {
+                        _activeTabId.value = fallbackWeb.id
+                        persistSession()
+                    }
+                } else {
+                    _activeTabId.value = HOME_TAB_ID
+                    persistSession()
+                    flushPendingXopenerPushIfHome(HOME_TAB_ID)
+                }
             }
         }
     }
@@ -946,6 +1081,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setPauseHistory(enabled: Boolean) {
+        if (!enabled && repository.hideAllMode.value) return
         repository.setPauseHistory(enabled)
     }
 
@@ -1017,10 +1153,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     pendingXopenerPush = true
                 }
                 _bookmarkSheet.value = null
-                val msg = if (previousUrl != null) {
-                    "Yer imi güncellendi (${info.fileName})"
-                } else {
-                    "Ortak TXT dosyasına eklendi (${info.fileName})"
+                val msg = when {
+                    previousUrl != null && info.isExternalLinked -> "Yer imi güncellendi (${info.fileName})"
+                    previousUrl != null -> "Yer imi güncellendi"
+                    info.isExternalLinked -> "Ortak TXT dosyasına eklendi (${info.fileName})"
+                    else -> "Yer imi uygulama hafızasına eklendi"
                 }
                 _events.tryEmit(BrowserUiEvent.ShowMessage(msg))
             }.onFailure { err ->
@@ -1089,6 +1226,13 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun setShowSettingsScreen(show: Boolean) {
         _showSettingsScreen.value = show
+        if (!show) {
+            _showHiddenPrivacyScreen.value = false
+        }
+    }
+
+    fun setShowHiddenPrivacyScreen(show: Boolean) {
+        _showHiddenPrivacyScreen.value = show
     }
 
     fun reloadTabsMatchingHost(host: String) {
@@ -1150,14 +1294,556 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun getTabUrl(tabId: String): String? = _tabs.value.firstOrNull { it.id == tabId }?.url
 
     fun onMediaStreamDetected(tabId: String, media: DetectedMedia) {
-        if (tabId == HOME_TAB_ID) return
+        if (tabId == HOME_TAB_ID || isVideoDetectorEffectivelyHidden()) return
         _detectedMediaByTab.update { map ->
             val current = map[tabId].orEmpty()
-            if (current.any { it.url == media.url }) return@update map
-            // Prioritize HLS/DASH/MP4 and cap at 20 per tab
-            val next = (listOf(media) + current).take(20)
-            map + (tabId to next)
+            val existingIdx = current.indexOfFirst { it.url == media.url }
+            val merged = if (existingIdx >= 0) {
+                val old = current[existingIdx]
+                val nextQuality = media.qualityLabel ?: old.qualityLabel
+                val nextDur = media.durationMs ?: old.durationMs
+                val nextSize = media.sizeBytes ?: old.sizeBytes
+                val updated = old.copy(
+                    qualityLabel = nextQuality,
+                    durationMs = nextDur,
+                    sizeBytes = nextSize,
+                    isLikelyAd = old.isLikelyAd && media.isLikelyAd
+                )
+                if (updated == old) return@update map
+                current.toMutableList().apply { set(existingIdx, updated) }
+            } else {
+                listOf(media) + current
+            }
+            map + (tabId to sortDetectedMedia(merged).take(30))
         }
+    }
+
+    private fun sortDetectedMedia(list: List<DetectedMedia>): List<DetectedMedia> {
+        return list.sortedWith(
+            compareBy<DetectedMedia> { it.isLikelyAd }
+                .thenByDescending { it.durationMs ?: 0L }
+                .thenByDescending { MediaStreamDetector.qualityRank(it.qualityLabel) }
+                .thenByDescending { it.sizeBytes ?: 0L }
+                .thenByDescending { it.detectedAt }
+        )
+    }
+
+    fun fetchMetadataForTab(tabId: String, userAgent: String?) {
+        val current = _detectedMediaByTab.value[tabId].orEmpty()
+        val pending = current.filter { !it.metadataLoaded }
+        if (pending.isEmpty()) return
+        pending.forEach { item ->
+            viewModelScope.launch(Dispatchers.IO) {
+                val cookies = runCatching { CookieManager.getInstance().getCookie(item.url) }.getOrNull()
+                val meta = MediaStreamDetector.fetchStreamMetadata(
+                    media = item,
+                    userAgent = userAgent,
+                    cookies = cookies
+                )
+                _detectedMediaByTab.update { map ->
+                    val list = map[tabId] ?: return@update map
+                    val updated = list.map { m ->
+                        if (m.url == item.url) {
+                            m.copy(
+                                sizeBytes = meta.sizeBytes ?: m.sizeBytes,
+                                durationMs = meta.durationMs ?: m.durationMs,
+                                qualityLabel = meta.qualityLabel ?: m.qualityLabel,
+                                metadataLoaded = true
+                            )
+                        } else m
+                    }
+                    map + (tabId to sortDetectedMedia(updated))
+                }
+            }
+        }
+    }
+
+    fun previewDetectedMedia(media: DetectedMedia, userAgent: String?) {
+        _localViewerTarget.value = LocalViewerTarget.RemoteVideo(
+            url = media.url,
+            title = media.title,
+            mimeType = media.mimeType,
+            pageUrl = media.pageUrl,
+            userAgent = userAgent
+        )
+    }
+
+    fun setHideVideoDetector(hidden: Boolean) {
+        repository.setHideVideoDetector(hidden)
+        if (hidden) {
+            _showDetectedMediaSheet.value = false
+        }
+    }
+
+    fun setHideVideoPlayer(hidden: Boolean) {
+        if (!hidden && repository.hideAllMode.value) return
+        repository.setHideVideoPlayer(hidden)
+        if (hidden) {
+            _videoPlayerActive.value = false
+        }
+    }
+
+    fun setHideAllMode(enabled: Boolean) {
+        repository.setHideAllMode(enabled)
+        if (enabled) {
+            _videoPlayerActive.value = false
+            _showVpnSheet.value = false
+            _bookmarkSheet.value = null
+            if (_activeTabId.value == HOME_TAB_ID) {
+                val existingWeb = _tabs.value.firstOrNull { !it.isHome && !it.isNewTab }
+                if (existingWeb != null) {
+                    _activeTabId.value = existingWeb.id
+                } else {
+                    val googleTab = BrowserTab(
+                        url = GOOGLE_HOME_URL,
+                        title = "Google",
+                        isHome = false,
+                        isNewTab = false,
+                        isLoading = true,
+                        progress = 10
+                    )
+                    _tabs.update { it + googleTab }
+                    assignFallbackTint(googleTab.id, GOOGLE_HOME_URL)
+                    _activeTabId.value = googleTab.id
+                }
+                persistSession()
+            } else if (getActiveTab().isNewTab) {
+                openNewTab(GOOGLE_HOME_URL, makeActive = true)
+            }
+        }
+    }
+
+    fun setAskBeforeDownload(ask: Boolean) {
+        repository.setAskBeforeDownload(ask)
+    }
+
+    fun requestPickDefaultDownloadFolder() {
+        _events.tryEmit(BrowserUiEvent.RequestPickDefaultDownloadFolder)
+    }
+
+    fun requestPickPerDownloadFolder() {
+        _events.tryEmit(BrowserUiEvent.RequestPickPerDownloadFolder)
+    }
+
+    fun onDefaultDownloadFolderPicked(treeUri: Uri) {
+        val name = extractTreeFolderName(treeUri)
+        repository.setDefaultDownloadFolder(treeUri, name)
+        _events.tryEmit(
+            BrowserUiEvent.ShowMessage(
+                getApplication<Application>().getString(R.string.download_folder_updated_toast, name)
+            )
+        )
+    }
+
+    fun resetDefaultDownloadFolder() {
+        repository.setDefaultDownloadFolder(null, "İndirilenler")
+        _events.tryEmit(
+            BrowserUiEvent.ShowMessage(
+                getApplication<Application>().getString(R.string.download_folder_reset_toast)
+            )
+        )
+    }
+
+    fun onPerDownloadFolderPicked(treeUri: Uri) {
+        val name = extractTreeFolderName(treeUri)
+        _pendingDownload.update { current ->
+            current?.copy(targetTreeUri = treeUri.toString(), targetFolderLabel = name)
+        }
+    }
+
+    fun resetPendingDownloadFolderToDefault() {
+        _pendingDownload.update { current ->
+            current?.copy(
+                targetTreeUri = null,
+                targetFolderLabel = getApplication<Application>().getString(R.string.download_folder_default)
+            )
+        }
+    }
+
+    fun requestDirectDownload(
+        url: String,
+        userAgent: String? = null,
+        contentDisposition: String? = null,
+        mimeType: String? = null,
+        suggestedTitle: String? = null,
+        referer: String? = null
+    ) {
+        if (repository.askBeforeDownload.value) {
+            val suggested = suggestedTitle?.trim()?.takeIf { it.isNotBlank() }
+                ?: downloadManager.suggestFileName(url, contentDisposition, mimeType)
+            val defTree = repository.defaultDownloadTreeUri.value
+            val defLabel = if (defTree != null) {
+                repository.defaultDownloadFolderName.value
+            } else {
+                getApplication<Application>().getString(R.string.download_folder_default)
+            }
+            _pendingDownload.value = PendingDownloadRequest(
+                url = url,
+                suggestedFileName = suggested,
+                mimeType = mimeType ?: "application/octet-stream",
+                userAgent = userAgent,
+                contentDisposition = contentDisposition,
+                referer = referer,
+                targetTreeUri = defTree,
+                targetFolderLabel = defLabel
+            )
+        } else {
+            startDirectDownload(
+                url = url,
+                userAgent = userAgent,
+                contentDisposition = contentDisposition,
+                mimeType = mimeType,
+                suggestedTitle = suggestedTitle,
+                referer = referer,
+                targetTreeUri = repository.defaultDownloadTreeUri.value
+            )
+        }
+    }
+
+    fun requestMediaStreamDownload(media: DetectedMedia, pageTitle: String? = null, userAgent: String? = null) {
+        if (MediaStreamDetector.isYouTubeUrl(media.url) || MediaStreamDetector.isYouTubeUrl(media.pageUrl)) {
+            _events.tryEmit(BrowserUiEvent.ShowMessage(getApplication<Application>().getString(R.string.downloads_youtube_blocked)))
+            return
+        }
+        if (MediaStreamDetector.hasDrmTokenInUrl(media.url)) {
+            _events.tryEmit(BrowserUiEvent.ShowMessage(getApplication<Application>().getString(R.string.downloads_drm_blocked)))
+            return
+        }
+        if (repository.askBeforeDownload.value) {
+            val baseName = (pageTitle?.trim()?.takeIf { it.isNotBlank() && it.length <= 80 }
+                ?: media.title.ifBlank { "video" })
+                .let { downloadManager.sanitizeFileName(it) }
+                .removeSuffix(media.type.defaultExt)
+                .ifBlank { "video" }
+            val suggested = if (media.type == MediaStreamType.MP4) "$baseName.mp4" else baseName
+            val defTree = if (media.type == MediaStreamType.MP4) repository.defaultDownloadTreeUri.value else null
+            val defLabel = if (defTree != null) {
+                repository.defaultDownloadFolderName.value
+            } else {
+                getApplication<Application>().getString(R.string.download_folder_default)
+            }
+            _pendingDownload.value = PendingDownloadRequest(
+                url = media.url,
+                suggestedFileName = suggested,
+                mimeType = media.mimeType,
+                userAgent = userAgent,
+                referer = media.pageUrl.takeIf { it.isNotBlank() },
+                streamMedia = media,
+                targetTreeUri = defTree,
+                targetFolderLabel = defLabel
+            )
+        } else {
+            startMediaStreamDownload(
+                media = media,
+                pageTitle = pageTitle,
+                userAgent = userAgent,
+                targetTreeUri = if (media.type == MediaStreamType.MP4) repository.defaultDownloadTreeUri.value else null
+            )
+        }
+    }
+
+    fun confirmPendingDownload(finalFileName: String) {
+        val req = _pendingDownload.value ?: return
+        _pendingDownload.value = null
+        val safeName = finalFileName.trim().ifBlank { req.suggestedFileName }
+        val stagedPath = req.inlineTempFilePath
+        if (stagedPath != null) {
+            _events.tryEmit(BrowserUiEvent.RequestNotificationPermission)
+            viewModelScope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    downloadManager.enqueueStagedFileDownload(
+                        tempFilePath = stagedPath,
+                        fileName = safeName,
+                        mimeType = req.mimeType,
+                        targetTreeUri = req.targetTreeUri
+                    )
+                }
+                res.onSuccess { rec ->
+                    _events.tryEmit(BrowserUiEvent.ShowDownloadStarted(rec.title))
+                }.onFailure { err ->
+                    _events.tryEmit(BrowserUiEvent.ShowMessage(err.message ?: "İndirme başlatılamadı"))
+                }
+            }
+            return
+        }
+        val stream = req.streamMedia
+        if (stream != null) {
+            startMediaStreamDownload(
+                media = stream,
+                pageTitle = safeName,
+                userAgent = req.userAgent,
+                customFileName = safeName,
+                targetTreeUri = req.targetTreeUri
+            )
+        } else {
+            startDirectDownload(
+                url = req.url,
+                userAgent = req.userAgent,
+                contentDisposition = req.contentDisposition,
+                mimeType = req.mimeType,
+                suggestedTitle = safeName,
+                referer = req.referer,
+                customFileName = safeName,
+                targetTreeUri = req.targetTreeUri
+            )
+        }
+    }
+
+    fun dismissPendingDownload() {
+        val staged = _pendingDownload.value?.inlineTempFilePath
+        if (staged != null) {
+            runCatching { File(staged).delete() }
+        }
+        _pendingDownload.value = null
+    }
+
+    fun requestDataUrlDownload(
+        dataUrl: String,
+        fileName: String? = null,
+        mimeType: String? = null
+    ) {
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val staged = withContext(Dispatchers.IO) {
+                runCatching {
+                    val commaIdx = dataUrl.indexOf(',')
+                    if (commaIdx <= 0) error("Geçersiz veri bağlantısı")
+                    val header = dataUrl.substring(5, commaIdx)
+                    val payload = dataUrl.substring(commaIdx + 1)
+                    val isBase64 = header.contains(";base64", ignoreCase = true)
+                    val parsedMime = header.substringBefore(';').trim()
+                        .ifBlank { mimeType?.trim().orEmpty() }
+                        .ifBlank { "application/octet-stream" }
+                    val bytes = if (isBase64) {
+                        Base64.decode(payload, Base64.DEFAULT)
+                    } else {
+                        Uri.decode(payload).toByteArray(StandardCharsets.UTF_8)
+                    }
+                    val ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(parsedMime) ?: "bin"
+                    val baseName = fileName?.trim()?.takeIf { it.isNotBlank() && it != "downloadfile.bin" }
+                        ?: "xopener_${System.currentTimeMillis()}.$ext"
+                    val finalName = downloadManager.sanitizeFileName(baseName).ifBlank { "xopener_${System.currentTimeMillis()}.$ext" }
+                    val dir = File(app.cacheDir, "staged_downloads").apply { mkdirs() }
+                    val tempFile = File(dir, "dl_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}.tmp")
+                    tempFile.writeBytes(bytes)
+                    Triple(tempFile.absolutePath, finalName, parsedMime)
+                }
+            }
+            staged.onSuccess { (path, suggestedName, resolvedMime) ->
+                if (repository.askBeforeDownload.value) {
+                    val defTree = repository.defaultDownloadTreeUri.value
+                    val defLabel = if (defTree != null) {
+                        repository.defaultDownloadFolderName.value
+                    } else {
+                        app.getString(R.string.download_folder_default)
+                    }
+                    _pendingDownload.value = PendingDownloadRequest(
+                        url = "blob://$suggestedName",
+                        suggestedFileName = suggestedName,
+                        mimeType = resolvedMime,
+                        targetTreeUri = defTree,
+                        targetFolderLabel = defLabel,
+                        inlineTempFilePath = path
+                    )
+                } else {
+                    _events.tryEmit(BrowserUiEvent.RequestNotificationPermission)
+                    val res = withContext(Dispatchers.IO) {
+                        downloadManager.enqueueStagedFileDownload(
+                            tempFilePath = path,
+                            fileName = suggestedName,
+                            mimeType = resolvedMime,
+                            targetTreeUri = repository.defaultDownloadTreeUri.value
+                        )
+                    }
+                    res.onSuccess { rec ->
+                        _events.tryEmit(BrowserUiEvent.ShowDownloadStarted(rec.title))
+                    }.onFailure { err ->
+                        _events.tryEmit(BrowserUiEvent.ShowMessage(err.message ?: "İndirme başlatılamadı"))
+                    }
+                }
+            }.onFailure {
+                _events.tryEmit(BrowserUiEvent.ShowMessage(app.getString(R.string.downloads_open_failed)))
+            }
+        }
+    }
+
+    // ---------- OAUTH POPUP WEBVIEW ----------
+    fun showPopupWebView(popup: WebView) {
+        _popupWebView.value = popup
+    }
+
+    fun dismissPopupWebView(popup: WebView? = null) {
+        val current = _popupWebView.value ?: return
+        if (popup == null || popup === current) {
+            _popupWebView.value = null
+            runCatching {
+                CookieManager.getInstance().flush()
+                current.destroy()
+            }
+        }
+    }
+
+    // ---------- PER-SITE WEB PERMISSIONS (CAMERA / MIC / LOCATION / PROTECTED MEDIA) ----------
+    fun getSitePermissions(host: String): Map<SitePermissionType, SitePermissionDecision> {
+        return repository.getAllSitePermissions(host)
+    }
+
+    fun isAndroidPermissionGranted(type: SitePermissionType): Boolean {
+        val perms = type.androidPermissions
+        if (perms.isEmpty()) return true
+        val app = getApplication<Application>()
+        return if (type == SitePermissionType.LOCATION) {
+            perms.any { ContextCompat.checkSelfPermission(app, it) == PackageManager.PERMISSION_GRANTED }
+        } else {
+            perms.all { ContextCompat.checkSelfPermission(app, it) == PackageManager.PERMISSION_GRANTED }
+        }
+    }
+
+    fun requestOsPermissionsForType(type: SitePermissionType) {
+        val missing = missingAndroidPermissions(listOf(type))
+        if (missing.isEmpty()) {
+            _sitePermissionVersion.update { it + 1 }
+            return
+        }
+        pendingOsPermissionCallback = { _ ->
+            _sitePermissionVersion.update { it + 1 }
+        }
+        _events.tryEmit(BrowserUiEvent.RequestAndroidPermissions(missing))
+    }
+
+    fun setSitePermission(host: String, type: SitePermissionType, decision: SitePermissionDecision) {
+        repository.setSitePermission(host, type, decision)
+        _sitePermissionVersion.update { it + 1 }
+        if (decision == SitePermissionDecision.ALLOW && !isAndroidPermissionGranted(type)) {
+            requestOsPermissionsForType(type)
+        }
+    }
+
+    private fun missingAndroidPermissions(types: List<SitePermissionType>): List<String> {
+        val app = getApplication<Application>()
+        val needed = LinkedHashSet<String>()
+        types.forEach { t ->
+            if (!isAndroidPermissionGranted(t)) {
+                needed.addAll(t.androidPermissions)
+            }
+        }
+        return needed.filter {
+            ContextCompat.checkSelfPermission(app, it) != PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    fun onRuntimePermissionsResult(results: Map<String, Boolean>) {
+        val cb = pendingOsPermissionCallback
+        pendingOsPermissionCallback = null
+        cb?.invoke(results)
+        _sitePermissionVersion.update { it + 1 }
+    }
+
+    fun handleWebPermissionRequest(host: String, request: PermissionRequest) {
+        val types = SitePermissionType.fromWebResources(request.resources)
+        if (types.isEmpty()) {
+            request.deny()
+            return
+        }
+        val decisions = types.map { repository.getSitePermission(host, it) }
+        if (decisions.any { it == SitePermissionDecision.BLOCK }) {
+            request.deny()
+            return
+        }
+        if (decisions.all { it == SitePermissionDecision.ALLOW }) {
+            grantWebPermissionWithOsCheck(request, types)
+            return
+        }
+        // Cancel any stale pending request cleanly
+        runCatching { pendingPermissionRequest?.deny() }
+        pendingPermissionRequest = request
+        pendingPermissionHost = host
+        pendingPermissionTypes = types
+        _pendingWebPermissionPrompt.value = PendingWebPermissionPrompt(
+            host = host,
+            types = types,
+            isGeolocation = false
+        )
+    }
+
+    fun handleGeolocationRequest(host: String, origin: String, callback: GeolocationPermissions.Callback) {
+        val decision = repository.getSitePermission(host, SitePermissionType.LOCATION)
+        when (decision) {
+            SitePermissionDecision.BLOCK -> callback.invoke(origin, false, false)
+            SitePermissionDecision.ALLOW -> grantGeolocationWithOsCheck(origin, callback)
+            SitePermissionDecision.ASK -> {
+                runCatching { pendingGeoCallback?.invoke(pendingGeoOrigin ?: "", false, false) }
+                pendingGeoOrigin = origin
+                pendingGeoHost = host
+                pendingGeoCallback = callback
+                _pendingWebPermissionPrompt.value = PendingWebPermissionPrompt(
+                    host = host,
+                    types = listOf(SitePermissionType.LOCATION),
+                    isGeolocation = true
+                )
+            }
+        }
+    }
+
+    fun resolvePendingWebPermissionPrompt(allow: Boolean) {
+        val prompt = _pendingWebPermissionPrompt.value ?: return
+        _pendingWebPermissionPrompt.value = null
+        val decision = if (allow) SitePermissionDecision.ALLOW else SitePermissionDecision.BLOCK
+        prompt.types.forEach { repository.setSitePermission(prompt.host, it, decision) }
+        _sitePermissionVersion.update { it + 1 }
+
+        if (prompt.isGeolocation) {
+            val origin = pendingGeoOrigin ?: ""
+            val cb = pendingGeoCallback
+            pendingGeoOrigin = null
+            pendingGeoHost = null
+            pendingGeoCallback = null
+            if (cb != null) {
+                if (allow) grantGeolocationWithOsCheck(origin, cb) else cb.invoke(origin, false, false)
+            }
+        } else {
+            val req = pendingPermissionRequest
+            val types = pendingPermissionTypes
+            pendingPermissionRequest = null
+            pendingPermissionHost = null
+            pendingPermissionTypes = emptyList()
+            if (req != null) {
+                if (allow) grantWebPermissionWithOsCheck(req, types) else req.deny()
+            }
+        }
+    }
+
+    private fun grantWebPermissionWithOsCheck(request: PermissionRequest, types: List<SitePermissionType>) {
+        val missing = missingAndroidPermissions(types)
+        if (missing.isEmpty()) {
+            val allowedResources = types.mapNotNull { it.webResource }.toTypedArray()
+            runCatching { request.grant(allowedResources) }.onFailure { request.deny() }
+            return
+        }
+        pendingOsPermissionCallback = { _ ->
+            val grantedResources = types.filter { isAndroidPermissionGranted(it) }
+                .mapNotNull { it.webResource }
+                .toTypedArray()
+            if (grantedResources.isNotEmpty()) {
+                runCatching { request.grant(grantedResources) }.onFailure { request.deny() }
+            } else {
+                request.deny()
+            }
+        }
+        _events.tryEmit(BrowserUiEvent.RequestAndroidPermissions(missing))
+    }
+
+    private fun grantGeolocationWithOsCheck(origin: String, callback: GeolocationPermissions.Callback) {
+        val missing = missingAndroidPermissions(listOf(SitePermissionType.LOCATION))
+        if (missing.isEmpty()) {
+            callback.invoke(origin, true, false)
+            return
+        }
+        pendingOsPermissionCallback = { _ ->
+            val granted = isAndroidPermissionGranted(SitePermissionType.LOCATION)
+            callback.invoke(origin, granted, false)
+        }
+        _events.tryEmit(BrowserUiEvent.RequestAndroidPermissions(missing))
     }
 
     fun startDirectDownload(
@@ -1166,7 +1852,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         contentDisposition: String? = null,
         mimeType: String? = null,
         suggestedTitle: String? = null,
-        referer: String? = null
+        referer: String? = null,
+        customFileName: String? = null,
+        targetTreeUri: String? = null
     ) {
         _events.tryEmit(BrowserUiEvent.RequestNotificationPermission)
         downloadManager.enqueueDirectDownload(
@@ -1175,7 +1863,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             contentDisposition = contentDisposition,
             mimeType = mimeType,
             suggestedTitle = suggestedTitle,
-            referer = referer
+            referer = referer,
+            customFileName = customFileName,
+            targetTreeUri = targetTreeUri
         ).onSuccess { rec ->
             _events.tryEmit(BrowserUiEvent.ShowDownloadStarted(rec.title))
         }.onFailure { err ->
@@ -1183,12 +1873,20 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun startMediaStreamDownload(media: DetectedMedia, pageTitle: String? = null, userAgent: String? = null) {
+    fun startMediaStreamDownload(
+        media: DetectedMedia,
+        pageTitle: String? = null,
+        userAgent: String? = null,
+        customFileName: String? = null,
+        targetTreeUri: String? = null
+    ) {
         _events.tryEmit(BrowserUiEvent.RequestNotificationPermission)
         downloadManager.enqueueMediaStream(
             media = media,
             pageTitle = pageTitle,
-            userAgent = userAgent
+            userAgent = userAgent,
+            customFileName = customFileName,
+            targetTreeUri = targetTreeUri
         ) { result ->
             result.onSuccess { rec ->
                 _events.tryEmit(BrowserUiEvent.ShowDownloadStarted(rec.title))
@@ -1196,6 +1894,94 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 _events.tryEmit(BrowserUiEvent.ShowMessage(err.message ?: "İndirme başlatılamadı"))
             }
         }
+    }
+
+    // ---------- PERMANENT VIDEO PLAYER GALLERY TAB ----------
+    fun openVideoPlayerTab() {
+        if (isVideoPlayerEffectivelyHidden()) return
+        _videoPlayerActive.value = true
+        val folderUri = repository.videoPlayerFolderUri.value
+        if (folderUri != null && _videoPlayerItems.value.isEmpty()) {
+            refreshVideoPlayerFolder()
+        } else if (folderUri != null) {
+            _videoPlayerWatchedKeys.value = repository.getWatchedVideoKeys(folderUri)
+        }
+    }
+
+    fun closeVideoPlayerTab() {
+        _videoPlayerActive.value = false
+    }
+
+    fun requestPickVideoPlayerFolder() {
+        _events.tryEmit(BrowserUiEvent.RequestPickVideoPlayerFolder)
+    }
+
+    fun onVideoPlayerFolderPicked(treeUri: Uri) {
+        val name = extractTreeFolderName(treeUri)
+        repository.setVideoPlayerFolder(treeUri, name)
+        _events.tryEmit(
+            BrowserUiEvent.ShowMessage(
+                getApplication<Application>().getString(R.string.video_player_folder_selected_toast, name)
+            )
+        )
+        refreshVideoPlayerFolder()
+    }
+
+    fun refreshVideoPlayerFolder() {
+        val folderUri = repository.videoPlayerFolderUri.value ?: run {
+            _videoPlayerItems.value = emptyList()
+            _videoPlayerWatchedKeys.value = emptySet()
+            return
+        }
+        viewModelScope.launch {
+            _videoPlayerLoading.value = true
+            _videoPlayerWatchedKeys.value = repository.getWatchedVideoKeys(folderUri)
+            val list = scanVideosInTree(getApplication(), folderUri)
+            _videoPlayerItems.value = list
+            _videoPlayerLoading.value = false
+        }
+    }
+
+    fun openGalleryVideo(item: GalleryVideoItem) {
+        val folderUri = repository.videoPlayerFolderUri.value
+        if (folderUri != null) {
+            repository.markVideoWatched(folderUri, item.key)
+            _videoPlayerWatchedKeys.value = repository.getWatchedVideoKeys(folderUri)
+        }
+        _localViewerTarget.value = LocalViewerTarget.VideoUri(uri = item.uri, title = item.name)
+    }
+
+    fun openRandomUnwatchedVideo() {
+        val watched = _videoPlayerWatchedKeys.value
+        val unwatched = _videoPlayerItems.value.filter { it.key !in watched }
+        if (unwatched.isEmpty()) {
+            _events.tryEmit(
+                BrowserUiEvent.ShowMessage(
+                    getApplication<Application>().getString(R.string.video_player_all_watched_toast)
+                )
+            )
+            return
+        }
+        val picked = unwatched.random()
+        openGalleryVideo(picked)
+    }
+
+    fun resetVideoPlayerWatchedDots() {
+        val folderUri = repository.videoPlayerFolderUri.value ?: return
+        repository.resetWatchedVideos(folderUri)
+        _videoPlayerWatchedKeys.value = emptySet()
+        _events.tryEmit(
+            BrowserUiEvent.ShowMessage(
+                getApplication<Application>().getString(R.string.video_player_reset_dots_toast)
+            )
+        )
+    }
+
+    private fun extractTreeFolderName(treeUri: Uri): String {
+        val raw = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull().orEmpty()
+        val afterColon = raw.substringAfter(':', raw)
+        val last = afterColon.trimEnd('/').substringAfterLast('/').ifBlank { "Klasör" }
+        return last
     }
 
     fun startVideoUrlDownload(videoUrl: String, pageTitle: String? = null, pageUrl: String? = null, userAgent: String? = null) {
@@ -1352,9 +2138,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun importWireGuardConfig(uri: Uri) {
         viewModelScope.launch {
             val app = getApplication<Application>()
-            vpnManager.importConfigFromUri(uri)
-                .onSuccess { info ->
-                    _events.tryEmit(BrowserUiEvent.ShowMessage(app.getString(R.string.vpn_imported_toast, info.name)))
+            vpnManager.parseConfigForImport(uri)
+                .onSuccess { pending ->
+                    _pendingVpnImport.value = pending
                 }
                 .onFailure { err ->
                     _events.tryEmit(
@@ -1366,8 +2152,36 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun removeVpnProfile() {
-        vpnManager.removeProfile()
+    fun confirmImportVpnProfile(nickname: String) {
+        val pending = _pendingVpnImport.value ?: return
+        _pendingVpnImport.value = null
+        val saved = vpnManager.saveImportedProfile(pending, nickname)
+        _events.tryEmit(
+            BrowserUiEvent.ShowMessage(
+                getApplication<Application>().getString(R.string.vpn_imported_toast, saved.name)
+            )
+        )
+    }
+
+    fun dismissPendingVpnImport() {
+        _pendingVpnImport.value = null
+    }
+
+    fun selectVpnProfile(profileId: String) {
+        vpnManager.selectProfile(profileId)
+    }
+
+    fun renameVpnProfile(profileId: String, nickname: String) {
+        vpnManager.renameProfile(profileId, nickname)
+        _events.tryEmit(
+            BrowserUiEvent.ShowMessage(
+                getApplication<Application>().getString(R.string.vpn_profile_renamed_toast)
+            )
+        )
+    }
+
+    fun removeVpnProfile(profileId: String) {
+        vpnManager.removeProfile(profileId)
         _events.tryEmit(BrowserUiEvent.ShowMessage(getApplication<Application>().getString(R.string.vpn_removed_toast)))
     }
 
@@ -1661,19 +2475,95 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (!forcePushEmpty && plain.isEmpty() && !info.isExternalLinked && info.linkCount == 0 && info.catalogCount == 0) {
             return
         }
+        val exposedFileName = if (info.isExternalLinked) info.fileName else ""
         val js = "window.__xopenerApplyFromNative && window.__xopenerApplyFromNative(" +
             "${JSONObject.quote(plain)}, " +
-            "${JSONObject.quote(info.fileName)}, " +
+            "${JSONObject.quote(exposedFileName)}, " +
             "${info.isEncrypted}, " +
             "${info.isExternalLinked});"
         _events.tryEmit(BrowserUiEvent.PushDataToXopener(js))
     }
 
+    // ---------- FULL SETTINGS BACKUP & RESTORE ----------
+    fun requestExportSettingsBackup() {
+        _events.tryEmit(BrowserUiEvent.RequestExportSettingsBackup)
+    }
+
+    fun requestImportSettingsBackup() {
+        _events.tryEmit(BrowserUiEvent.RequestImportSettingsBackup)
+    }
+
+    fun exportSettingsBackup(uri: Uri) {
+        viewModelScope.launch {
+            val result = XopenerBackupManager.exportToUri(
+                context = getApplication(),
+                uri = uri,
+                repository = repository,
+                vpnManager = vpnManager,
+                htmlManager = htmlManager
+            )
+            result.onSuccess {
+                _events.tryEmit(
+                    BrowserUiEvent.ShowMessage(
+                        getApplication<Application>().getString(R.string.backup_export_success)
+                    )
+                )
+            }.onFailure { err ->
+                _events.tryEmit(
+                    BrowserUiEvent.ShowMessage(
+                        getApplication<Application>().getString(
+                            R.string.backup_export_error,
+                            err.message ?: "Bilinmeyen hata"
+                        )
+                    )
+                )
+            }
+        }
+    }
+
+    fun importSettingsBackup(uri: Uri) {
+        viewModelScope.launch {
+            val result = XopenerBackupManager.importFromUri(
+                context = getApplication(),
+                uri = uri,
+                repository = repository,
+                vpnManager = vpnManager,
+                htmlManager = htmlManager
+            )
+            result.onSuccess { summary ->
+                adBlocker.settings = repository.adBlockSettings.value
+                adBlocker.customBlockedDomains = withContext(Dispatchers.IO) {
+                    repository.loadMergedCustomBlockedDomains()
+                }
+                _sitePermissionVersion.update { it + 1 }
+                pushCurrentDataToXopener(forcePushEmpty = true)
+                _events.tryEmit(
+                    BrowserUiEvent.ShowMessage(
+                        getApplication<Application>().getString(
+                            R.string.backup_import_success,
+                            summary.vpnProfileCount,
+                            summary.providerCount
+                        )
+                    )
+                )
+            }.onFailure { err ->
+                _events.tryEmit(
+                    BrowserUiEvent.ShowMessage(
+                        getApplication<Application>().getString(
+                            R.string.backup_import_error,
+                            err.message ?: "Bilinmeyen hata"
+                        )
+                    )
+                )
+            }
+        }
+    }
+
     private fun resolveOmniboxInput(raw: String): String {
         val trimmed = raw.trim()
-        if (trimmed.isEmpty()) return XOPENER_HOME_URL
+        if (trimmed.isEmpty()) return if (repository.hideAllMode.value) GOOGLE_HOME_URL else XOPENER_HOME_URL
         if (trimmed.equals("xopener", ignoreCase = true) || trimmed.startsWith(XOPENER_ORIGIN)) {
-            return XOPENER_HOME_URL
+            return if (repository.hideAllMode.value) GOOGLE_HOME_URL else XOPENER_HOME_URL
         }
         if (trimmed.startsWith("http://", ignoreCase = true)) {
             return upgradeToHttpsIfEnabled(trimmed)
@@ -1695,6 +2585,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     companion object {
         const val HOME_TAB_ID = "xopener_home_tab"
+        const val GOOGLE_HOME_URL = "https://www.google.com"
         private const val MAX_UNDO_CLOSED_STACK = 20
 
         // Muted, tasteful dark-mode-friendly tint seeds so adjacent tabs always stay clearly distinct

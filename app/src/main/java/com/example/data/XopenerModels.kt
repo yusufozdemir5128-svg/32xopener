@@ -22,7 +22,7 @@ data class XopenerDocument(
 
 data class SyncInfo(
     val linkedUri: String? = null,
-    val fileName: String = "xopener_links.txt",
+    val fileName: String = "",
     val isExternalLinked: Boolean = false,
     val isEncrypted: Boolean = false,
     val lastSyncedAt: Long = 0L,

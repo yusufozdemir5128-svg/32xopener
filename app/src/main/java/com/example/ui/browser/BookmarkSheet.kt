@@ -133,7 +133,11 @@ fun BookmarkSheet(
                             modifier = Modifier.size(13.dp)
                         )
                         Text(
-                            text = syncInfo.fileName,
+                            text = if (syncInfo.isExternalLinked && syncInfo.fileName.isNotBlank()) {
+                                syncInfo.fileName
+                            } else {
+                                stringResource(R.string.sync_status_no_file_short)
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.secondary
                         )

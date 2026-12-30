@@ -262,4 +262,104 @@
     <string name="vpn_permission_denied">VPN izni reddedildi</string>
     <string name="vpn_removed_toast">WireGuard profili kaldırıldı</string>
     <string name="vpn_key_hidden">Özel anahtar gizli tutulur</string>
+    <string name="vpn_profiles_header">Sağlayıcılar (%1$d)</string>
+    <string name="vpn_add_profile_button">Yeni Sağlayıcı Ekle (.conf)</string>
+    <string name="vpn_show_details">Detayları Göster</string>
+    <string name="vpn_hide_details">Detayları Gizle</string>
+    <string name="vpn_rename_action">İsim Değiştir</string>
+    <string name="vpn_rename_dialog_title">Takma İsim Değiştir</string>
+    <string name="vpn_import_nickname_title">Sağlayıcıya İsim Ver</string>
+    <string name="vpn_nickname_hint">Takma isim (ör. Ev, Almanya, Hızlı)</string>
+    <string name="vpn_label_allowed_ips">İzin Verilen IP</string>
+    <string name="vpn_label_mtu">MTU</string>
+    <string name="vpn_profile_renamed_toast">Profil yeniden adlandırıldı</string>
+
+    <!-- Video Detector Preview & Metadata -->
+    <string name="detected_video_preview">Ön İzleme</string>
+    <string name="detected_video_loading_meta">Boyut ve süre alınıyor…</string>
+    <string name="detected_video_meta_unknown">Boyut ve süre bilgisi yok</string>
+
+    <!-- Download Confirmation & Settings -->
+    <string name="download_confirm_title">İndirmeyi Onayla</string>
+    <string name="download_confirm_filename_label">Dosya adı</string>
+    <string name="download_confirm_folder_label">Kaydedilecek konum</string>
+    <string name="download_confirm_change_folder">Konum Seç</string>
+    <string name="download_confirm_stream_note">HLS/DASH akışı Xopener çevrimdışı deposuna kaydedilir ve İndirmeler ekranından oynatılır.</string>
+    <string name="download_folder_default">İndirilenler (Varsayılan)</string>
+    <string name="download_folder_default_short">Varsayılan</string>
+    <string name="download_folder_updated_toast">Varsayılan indirme konumu: %1$s</string>
+    <string name="download_folder_reset_toast">Varsayılan indirme konumu İndirilenler olarak sıfırlandı</string>
+
+    <!-- Settings: Downloads & Video Player -->
+    <string name="settings_section_media">İndirmeler ve Video Oynatıcı</string>
+    <string name="settings_hide_video_detector">Video yakalayıcıyı gizle</string>
+    <string name="settings_hide_video_detector_desc">Sayfalardaki MP4/HLS/DASH indirme butonunu kapatır</string>
+    <string name="settings_hide_video_player">Video oynatıcı sekmesini gizle</string>
+    <string name="settings_hide_video_player_desc">Sağdaki kırmızı kalıcı video oynatıcı butonunu gizler</string>
+    <string name="settings_ask_before_download">Her indirmede sor</string>
+    <string name="settings_ask_before_download_desc">İndirmeden önce dosya adını ve kaydedilecek klasörü seç</string>
+    <string name="settings_default_download_folder">Varsayılan indirme konumu</string>
+    <string name="settings_default_download_folder_reset">Sıfırla</string>
+
+    <!-- Permanent Video Player Gallery Tab -->
+    <string name="video_player_title">Video Oynatıcı</string>
+    <string name="cd_video_player">Video Oynatıcı</string>
+    <string name="video_player_count_format">%1$d video · %2$d izlenmemiş</string>
+    <string name="video_player_random">Rastgele izlenmemiş video aç</string>
+    <string name="video_player_random_short">Rastgele</string>
+    <string name="video_player_reset_dots">İzlenme noktalarını sıfırla</string>
+    <string name="video_player_reset_dots_toast">Tüm videolar tekrar izlenmemiş olarak işaretlendi</string>
+    <string name="video_player_all_watched_toast">İzlenmemiş video kalmadı!</string>
+    <string name="video_player_pick_folder">Klasör Seç</string>
+    <string name="video_player_change_folder">Başka Klasör Seç</string>
+    <string name="video_player_empty_folder_title">Video klasörü seçilmedi</string>
+    <string name="video_player_empty_folder_desc">Videolarınızı galeri görünümünde görmek ve oynatmak için bir klasör seçin.</string>
+    <string name="video_player_no_videos_title">Bu klasörde video bulunamadı</string>
+    <string name="video_player_no_videos_desc">İçinde video dosyası bulunan başka bir klasör seçmeyi deneyin.</string>
+    <string name="video_player_folder_selected_toast">Klasör açıldı: %1$s</string>
+    <string name="cd_video_player_tab">Video Oynatıcı Sekmesi</string>
+    <string name="cancel_button">İptal</string>
+    <string name="save_button">Kaydet</string>
+
+    <!-- Site Permissions & OAuth Popup -->
+    <string name="site_permissions_title">Site İzinleri</string>
+    <string name="site_perm_camera">Kamera</string>
+    <string name="site_perm_microphone">Mikrofon</string>
+    <string name="site_perm_location">Konum</string>
+    <string name="site_perm_protected_media">Korumalı Medya (DRM)</string>
+    <string name="site_perm_allow">İzin Ver</string>
+    <string name="site_perm_ask">Sor</string>
+    <string name="site_perm_block">Engelle</string>
+    <string name="site_perm_android_missing">Android izni gerekli</string>
+    <string name="site_perm_grant_android">Android İznini Ver</string>
+    <string name="site_perm_prompt_title">%1$s erişim istiyor</string>
+    <string name="site_perm_prompt_desc">Bu site aşağıdakilere erişmek istiyor: %1$s</string>
+    <string name="oauth_popup_title">Oturum Aç</string>
+    <string name="oauth_popup_close">Pencereyi Kapat</string>
+
+    <!-- About & Hidden Privacy Screen -->
+    <string name="settings_section_about">Hakkında</string>
+    <string name="settings_version_title">Sürüm Bilgisi</string>
+    <string name="settings_version_fake_value">v4.12.8-rc3 (build 20261230)</string>
+    <string name="hidden_privacy_title">Gizlilik Seçenekleri</string>
+    <string name="hidden_privacy_hide_all">Tümünü Gizle</string>
+    <string name="hidden_privacy_hide_all_desc">Açıldığında geçmişi duraklatıp temizler; video oynatıcıyı, Xopener ana sayfasını, yer imi eklemeyi, VPN menüsünü ve indirme listesini gizler. Video yakalayıcı bu ayardan ayrıdır. Hiçbir dosyanız silinmez.</string>
+    <string name="hidden_privacy_sub_header">Alt Seçenekler</string>
+    <string name="hidden_privacy_locked_note">Tümünü Gizle açıkken bu ayarlar otomatik etkindir ve değiştirilemez.</string>
+    <string name="hidden_privacy_tap_hint">%1$d dokunuş kaldı</string>
+    <string name="hidden_privacy_unlocked_toast">Gizlilik Seçenekleri açıldı</string>
+    <string name="settings_section_downloads">İndirmeler</string>
+    <string name="sync_status_no_file">Dosya seçilmedi (yalnızca uygulama hafızası)</string>
+    <string name="sync_status_no_file_short">Dosya seçilmedi</string>
+
+    <!-- Backup & Restore -->
+    <string name="settings_section_backup">Yedekleme ve Geri Yükleme</string>
+    <string name="settings_backup_export">Ayarları Yedekle</string>
+    <string name="settings_backup_export_desc">VPN profilleri, reklam listeleri, site izinleri ve tüm ayarları dosyaya kaydet</string>
+    <string name="settings_backup_import">Yedekten Geri Yükle</string>
+    <string name="settings_backup_import_desc">Daha önce kaydedilen .json yedek dosyasını içe aktar</string>
+    <string name="backup_export_success">Tüm ayarlar yedeklendi</string>
+    <string name="backup_export_error">Yedek oluşturulamadı: %1$s</string>
+    <string name="backup_import_success">Yedek yüklendi (%1$d VPN, %2$d reklam listesi)</string>
+    <string name="backup_import_error">Yedek yüklenemedi: %1$s</string>
 </resources>

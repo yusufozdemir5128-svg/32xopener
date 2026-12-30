@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.xopenerbrowser.kqzmpw"
     minSdk = 24
     targetSdk = 37
-    versionCode = 13
-    versionName = "13.0"
+    versionCode = 18
+    versionName = "18.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

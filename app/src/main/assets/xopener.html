@@ -1320,7 +1320,7 @@ $('deleteLinkEditBtn').onclick = () => {
         if (!hadLock && lockCfg) {
           // Keep existing lock if file didn't contain one
         }
-        setFileName(name || (isExternal ? 'links.txt' : 'xopener_links.txt'));
+        setFileName(isExternal ? (name || 'links.txt') : '');
         markSynced(!!wasEnc);
         if (typeof secSyncUI === 'function') secSyncUI();
         refreshSyncDot();

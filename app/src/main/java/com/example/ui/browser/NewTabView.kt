@@ -40,6 +40,7 @@ import com.example.R
 fun NewTabView(
     onOpenXopenerHome: () -> Unit,
     onFocusOmnibox: () -> Unit,
+    showXopenerShortcut: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     Column(
@@ -86,20 +87,22 @@ fun NewTabView(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Button(
-                onClick = onOpenXopenerHome,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    contentColor = MaterialTheme.colorScheme.onPrimary
-                ),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                    .height(48.dp)
-                    .testTag("new_tab_xopener_button")
-            ) {
-                Icon(Icons.Rounded.Home, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(6.dp))
-                Text(stringResource(R.string.new_tab_open_xopener))
+            if (showXopenerShortcut) {
+                Button(
+                    onClick = onOpenXopenerHome,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("new_tab_xopener_button")
+                ) {
+                    Icon(Icons.Rounded.Home, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(stringResource(R.string.new_tab_open_xopener))
+                }
             }
             Surface(
                 shape = RoundedCornerShape(12.dp),

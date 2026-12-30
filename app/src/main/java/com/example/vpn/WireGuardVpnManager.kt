@@ -18,9 +18,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
+import java.util.UUID
 
 enum class VpnConnectionState {
     DISCONNECTED,
@@ -30,32 +33,51 @@ enum class VpnConnectionState {
 }
 
 data class WireGuardProfileInfo(
+    val id: String,
     val name: String,
     val endpoint: String,
     val addresses: String,
-    val dnsServers: String
+    val dnsServers: String,
+    val allowedIps: String = "0.0.0.0/0",
+    val mtu: String = "—",
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+data class PendingVpnImport(
+    val id: String,
+    val rawConfigText: String,
+    val suggestedName: String,
+    val parsedInfo: WireGuardProfileInfo
 )
 
 data class WireGuardUiState(
     val connectionState: VpnConnectionState = VpnConnectionState.DISCONNECTED,
-    val profile: WireGuardProfileInfo? = null,
+    val profiles: List<WireGuardProfileInfo> = emptyList(),
+    val selectedProfileId: String? = null,
+    val connectedProfileId: String? = null,
     val rxBytes: Long = 0L,
     val txBytes: Long = 0L,
     val errorMessage: String? = null
-)
+) {
+    val activeProfile: WireGuardProfileInfo?
+        get() = profiles.firstOrNull { it.id == selectedProfileId } ?: profiles.firstOrNull()
+}
 
 class WireGuardVpnManager(context: Context) {
 
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val vpnDir = File(appContext.filesDir, "wireguard").apply { mkdirs() }
-    private val configFile = File(vpnDir, "active.conf")
+    private val legacyConfigFile = File(vpnDir, "active.conf")
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val backend: Backend by lazy { GoBackend(appContext) }
 
     private val tunnel = object : Tunnel {
-        override fun getName(): String = sanitizeTunnelName(prefs.getString(KEY_PROFILE_NAME, "xopener_wg"))
+        override fun getName(): String {
+            val selected = _uiState.value.activeProfile?.name ?: "xopener_wg"
+            return sanitizeTunnelName(selected)
+        }
 
         override fun onStateChange(newState: Tunnel.State) {
             val mapped = when (newState) {
@@ -65,6 +87,13 @@ class WireGuardVpnManager(context: Context) {
             }
             _uiState.value = _uiState.value.copy(
                 connectionState = mapped,
+                connectedProfileId = if (mapped == VpnConnectionState.CONNECTED) {
+                    _uiState.value.selectedProfileId
+                } else if (mapped == VpnConnectionState.DISCONNECTED) {
+                    null
+                } else {
+                    _uiState.value.connectedProfileId
+                },
                 rxBytes = if (mapped == VpnConnectionState.DISCONNECTED) 0L else _uiState.value.rxBytes,
                 txBytes = if (mapped == VpnConnectionState.DISCONNECTED) 0L else _uiState.value.txBytes,
                 errorMessage = null
@@ -72,14 +101,39 @@ class WireGuardVpnManager(context: Context) {
         }
     }
 
-    private val _uiState = MutableStateFlow(WireGuardUiState(profile = loadSavedProfileInfo()))
+    private val _uiState = MutableStateFlow(loadInitialState())
     val uiState: StateFlow<WireGuardUiState> = _uiState.asStateFlow()
 
     @Volatile
-    private var activeConfig: Config? = loadSavedConfig()
+    private var activeRunningConfig: Config? = null
 
     init {
         startStatsPoller()
+    }
+
+    private fun loadInitialState(): WireGuardUiState {
+        // Migrate legacy single active.conf into multi-profile store automatically if present
+        val savedProfiles = loadPersistedProfiles().toMutableList()
+        if (savedProfiles.isEmpty() && legacyConfigFile.exists()) {
+            runCatching {
+                val parsed = BufferedReader(legacyConfigFile.reader()).use { Config.parse(it) }
+                val legacyName = prefs.getString(KEY_LEGACY_PROFILE_NAME, "WireGuard") ?: "WireGuard"
+                val id = UUID.randomUUID().toString()
+                legacyConfigFile.copyTo(profileFile(id), overwrite = true)
+                val info = extractSafeInfo(id, legacyName, parsed)
+                savedProfiles.add(info)
+                persistProfiles(savedProfiles)
+                prefs.edit().putString(KEY_SELECTED_PROFILE_ID, id).apply()
+                runCatching { legacyConfigFile.delete() }
+            }
+        }
+        val selectedId = prefs.getString(KEY_SELECTED_PROFILE_ID, null)
+            ?.takeIf { id -> savedProfiles.any { it.id == id } }
+            ?: savedProfiles.firstOrNull()?.id
+        return WireGuardUiState(
+            profiles = savedProfiles,
+            selectedProfileId = selectedId
+        )
     }
 
     private fun startStatsPoller() {
@@ -103,71 +157,138 @@ class WireGuardVpnManager(context: Context) {
         return runCatching { GoBackend.VpnService.prepare(appContext) }.getOrNull()
     }
 
-    suspend fun importConfigFromUri(uri: Uri): Result<WireGuardProfileInfo> = withContext(Dispatchers.IO) {
+    suspend fun parseConfigForImport(uri: Uri): Result<PendingVpnImport> = withContext(Dispatchers.IO) {
         runCatching {
             val rawName = queryDisplayName(uri)
                 ?.removeSuffix(".conf")
                 ?.takeIf { it.isNotBlank() }
                 ?: "WireGuard"
-
             val text = appContext.contentResolver.openInputStream(uri)?.use { stream ->
                 BufferedReader(InputStreamReader(stream)).readText()
             } ?: error("Dosya okunamadı")
-
             val parsed = Config.parse(BufferedReader(text.reader()))
-            // Disconnect existing tunnel before replacing configuration
-            if (_uiState.value.connectionState == VpnConnectionState.CONNECTED) {
-                runCatching { backend.setState(tunnel, Tunnel.State.DOWN, activeConfig) }
-            }
-
-            configFile.writeText(text)
-            prefs.edit().putString(KEY_PROFILE_NAME, sanitizeTunnelName(rawName)).apply()
-            activeConfig = parsed
-            val info = extractSafeInfo(rawName, parsed)
-            _uiState.value = WireGuardUiState(
-                connectionState = VpnConnectionState.DISCONNECTED,
-                profile = info
+            val id = UUID.randomUUID().toString()
+            val info = extractSafeInfo(id, rawName, parsed)
+            PendingVpnImport(
+                id = id,
+                rawConfigText = text,
+                suggestedName = rawName,
+                parsedInfo = info
             )
-            info
         }
     }
 
-    fun removeProfile() {
-        scope.launch {
-            if (_uiState.value.connectionState == VpnConnectionState.CONNECTED) {
-                runCatching { backend.setState(tunnel, Tunnel.State.DOWN, activeConfig) }
+    fun saveImportedProfile(pending: PendingVpnImport, nickname: String): WireGuardProfileInfo {
+        val cleanName = nickname.trim().take(48).ifBlank { pending.suggestedName }
+        profileFile(pending.id).writeText(pending.rawConfigText)
+        val info = pending.parsedInfo.copy(name = cleanName)
+        val updated = _uiState.value.profiles + info
+        persistProfiles(updated)
+        prefs.edit().putString(KEY_SELECTED_PROFILE_ID, info.id).apply()
+        _uiState.value = _uiState.value.copy(
+            profiles = updated,
+            selectedProfileId = info.id,
+            errorMessage = null
+        )
+        return info
+    }
+
+    fun selectProfile(profileId: String) {
+        val current = _uiState.value
+        if (current.profiles.none { it.id == profileId }) return
+        if (current.selectedProfileId == profileId) return
+        prefs.edit().putString(KEY_SELECTED_PROFILE_ID, profileId).apply()
+        // If switching while connected to another profile, disconnect cleanly so user can reconnect to the new one
+        if (current.connectionState == VpnConnectionState.CONNECTED && current.connectedProfileId != profileId) {
+            scope.launch {
+                runCatching { backend.setState(tunnel, Tunnel.State.DOWN, activeRunningConfig) }
+                activeRunningConfig = null
+                _uiState.value = _uiState.value.copy(
+                    connectionState = VpnConnectionState.DISCONNECTED,
+                    selectedProfileId = profileId,
+                    connectedProfileId = null,
+                    rxBytes = 0L,
+                    txBytes = 0L,
+                    errorMessage = null
+                )
             }
-            activeConfig = null
-            runCatching { configFile.delete() }
-            prefs.edit().remove(KEY_PROFILE_NAME).apply()
-            _uiState.value = WireGuardUiState(
-                connectionState = VpnConnectionState.DISCONNECTED,
-                profile = null
+        } else {
+            _uiState.value = current.copy(selectedProfileId = profileId, errorMessage = null)
+        }
+    }
+
+    fun renameProfile(profileId: String, newNickname: String) {
+        val clean = newNickname.trim().take(48)
+        if (clean.isEmpty()) return
+        val updated = _uiState.value.profiles.map {
+            if (it.id == profileId) it.copy(name = clean) else it
+        }
+        persistProfiles(updated)
+        _uiState.value = _uiState.value.copy(profiles = updated)
+    }
+
+    fun removeProfile(profileId: String) {
+        scope.launch {
+            val current = _uiState.value
+            if (current.connectedProfileId == profileId && current.connectionState == VpnConnectionState.CONNECTED) {
+                runCatching { backend.setState(tunnel, Tunnel.State.DOWN, activeRunningConfig) }
+                activeRunningConfig = null
+            }
+            runCatching { profileFile(profileId).delete() }
+            val updated = _uiState.value.profiles.filterNot { it.id == profileId }
+            persistProfiles(updated)
+            val nextSelected = if (_uiState.value.selectedProfileId == profileId) {
+                updated.firstOrNull()?.id
+            } else {
+                _uiState.value.selectedProfileId
+            }
+            prefs.edit().apply {
+                if (nextSelected != null) putString(KEY_SELECTED_PROFILE_ID, nextSelected)
+                else remove(KEY_SELECTED_PROFILE_ID)
+            }.apply()
+            _uiState.value = _uiState.value.copy(
+                connectionState = if (_uiState.value.connectedProfileId == profileId) {
+                    VpnConnectionState.DISCONNECTED
+                } else _uiState.value.connectionState,
+                connectedProfileId = if (_uiState.value.connectedProfileId == profileId) null else _uiState.value.connectedProfileId,
+                profiles = updated,
+                selectedProfileId = nextSelected,
+                rxBytes = if (_uiState.value.connectedProfileId == profileId) 0L else _uiState.value.rxBytes,
+                txBytes = if (_uiState.value.connectedProfileId == profileId) 0L else _uiState.value.txBytes
             )
         }
     }
 
     fun connect(onError: (String) -> Unit) {
-        val cfg = activeConfig ?: loadSavedConfig()?.also { activeConfig = it }
-        if (cfg == null) {
+        val targetProfile = _uiState.value.activeProfile
+        if (targetProfile == null) {
             onError("Önce bir .conf dosyası içe aktarın")
             return
         }
+        val cfg = loadConfig(targetProfile.id)
+        if (cfg == null) {
+            onError("Profil yapılandırması okunamadı")
+            return
+        }
         _uiState.value = _uiState.value.copy(
+            selectedProfileId = targetProfile.id,
             connectionState = VpnConnectionState.CONNECTING,
             errorMessage = null
         )
         scope.launch {
             try {
                 backend.setState(tunnel, Tunnel.State.UP, cfg)
+                activeRunningConfig = cfg
                 _uiState.value = _uiState.value.copy(
                     connectionState = VpnConnectionState.CONNECTED,
+                    connectedProfileId = targetProfile.id,
                     errorMessage = null
                 )
             } catch (t: Throwable) {
                 val msg = t.message?.take(120) ?: "Bağlanamadı"
                 _uiState.value = _uiState.value.copy(
                     connectionState = VpnConnectionState.ERROR,
+                    connectedProfileId = null,
                     errorMessage = msg
                 )
                 withContext(Dispatchers.Main) { onError(msg) }
@@ -176,11 +297,13 @@ class WireGuardVpnManager(context: Context) {
     }
 
     fun disconnect() {
-        val cfg = activeConfig
+        val cfg = activeRunningConfig
         scope.launch {
             runCatching { backend.setState(tunnel, Tunnel.State.DOWN, cfg) }
+            activeRunningConfig = null
             _uiState.value = _uiState.value.copy(
                 connectionState = VpnConnectionState.DISCONNECTED,
+                connectedProfileId = null,
                 rxBytes = 0L,
                 txBytes = 0L,
                 errorMessage = null
@@ -188,61 +311,186 @@ class WireGuardVpnManager(context: Context) {
         }
     }
 
-    fun shutdown() {
-        runCatching {
-            if (_uiState.value.connectionState == VpnConnectionState.CONNECTED) {
-                scope.launch {
-                    runCatching { backend.setState(tunnel, Tunnel.State.DOWN, activeConfig) }
-                }
-            }
-        }
-    }
+    private fun profileFile(id: String): File = File(vpnDir, "$id.conf")
 
-    private fun loadSavedConfig(): Config? {
-        if (!configFile.exists()) return null
+    private fun loadConfig(id: String): Config? {
+        val f = profileFile(id)
+        if (!f.exists()) return null
         return runCatching {
-            BufferedReader(configFile.reader()).use { Config.parse(it) }
+            BufferedReader(f.reader()).use { Config.parse(it) }
         }.getOrNull()
     }
 
-    private fun loadSavedProfileInfo(): WireGuardProfileInfo? {
-        val cfg = loadSavedConfig() ?: return null
-        val name = prefs.getString(KEY_PROFILE_NAME, "WireGuard") ?: "WireGuard"
-        return extractSafeInfo(name, cfg)
-    }
-
     // Extract display-safe metadata only — NEVER expose private key or preshared key
-    private fun extractSafeInfo(displayName: String, cfg: Config): WireGuardProfileInfo {
-        val peerEndpoint = cfg.peers.firstOrNull()?.endpoint?.map { it.toString() }?.orElse("—") ?: "—"
+    private fun extractSafeInfo(id: String, displayName: String, cfg: Config): WireGuardProfileInfo {
+        val peer = cfg.peers.firstOrNull()
+        val peerEndpoint = peer?.endpoint?.map { it.toString() }?.orElse("—") ?: "—"
+        val allowedIps = peer?.allowedIps?.joinToString(", ") { it.toString() }?.ifBlank { "—" } ?: "—"
         val addrs = cfg.`interface`.addresses.joinToString(", ") { it.toString() }.ifBlank { "—" }
         val dns = cfg.`interface`.dnsServers.joinToString(", ") { it.hostAddress ?: it.toString() }.ifBlank { "—" }
+        val mtu = cfg.`interface`.mtu.map { it.toString() }.orElse("—")
         return WireGuardProfileInfo(
+            id = id,
             name = displayName,
             endpoint = peerEndpoint,
             addresses = addrs,
-            dnsServers = dns
+            dnsServers = dns,
+            allowedIps = allowedIps,
+            mtu = mtu
         )
     }
 
+    private fun loadPersistedProfiles(): List<WireGuardProfileInfo> {
+        val raw = prefs.getString(KEY_PROFILES_JSON, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            val list = ArrayList<WireGuardProfileInfo>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id")
+                if (id.isBlank() || !profileFile(id).exists()) continue
+                list.add(
+                    WireGuardProfileInfo(
+                        id = id,
+                        name = o.optString("name", "WireGuard"),
+                        endpoint = o.optString("endpoint", "—"),
+                        addresses = o.optString("addresses", "—"),
+                        dnsServers = o.optString("dnsServers", "—"),
+                        allowedIps = o.optString("allowedIps", "0.0.0.0/0"),
+                        mtu = o.optString("mtu", "—"),
+                        createdAt = o.optLong("createdAt", System.currentTimeMillis())
+                    )
+                )
+            }
+            list
+        }.getOrDefault(emptyList())
+    }
+
+    private fun persistProfiles(list: List<WireGuardProfileInfo>) {
+        runCatching {
+            val arr = JSONArray()
+            list.forEach { p ->
+                arr.put(
+                    JSONObject().apply {
+                        put("id", p.id)
+                        put("name", p.name)
+                        put("endpoint", p.endpoint)
+                        put("addresses", p.addresses)
+                        put("dnsServers", p.dnsServers)
+                        put("allowedIps", p.allowedIps)
+                        put("mtu", p.mtu)
+                        put("createdAt", p.createdAt)
+                    }
+                )
+            }
+            prefs.edit().putString(KEY_PROFILES_JSON, arr.toString()).apply()
+        }
+    }
+
     private fun sanitizeTunnelName(raw: String?): String {
-        val cleaned = raw.orEmpty()
+        return raw.orEmpty()
             .replace(Regex("[^a-zA-Z0-9_=-]"), "_")
             .take(15)
             .ifBlank { "xopener_wg" }
-        return cleaned
     }
 
     private fun queryDisplayName(uri: Uri): String? {
         return runCatching {
             appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                ?.use { c ->
-                    if (c.moveToFirst()) c.getString(0) else null
-                }
+                ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
         }.getOrNull()
+    }
+
+    // ---------- BACKUP & RESTORE ----------
+    fun exportProfilesJson(): JSONObject {
+        val arr = JSONArray()
+        _uiState.value.profiles.forEach { profile ->
+            val f = profileFile(profile.id)
+            if (f.exists()) {
+                val rawConf = runCatching { f.readText() }.getOrDefault("")
+                if (rawConf.isNotBlank()) {
+                    arr.put(
+                        JSONObject().apply {
+                            put("id", profile.id)
+                            put("name", profile.name)
+                            put("createdAt", profile.createdAt)
+                            put("rawConfig", rawConf)
+                        }
+                    )
+                }
+            }
+        }
+        return JSONObject().apply {
+            put("selectedProfileId", _uiState.value.selectedProfileId ?: JSONObject.NULL)
+            put("profiles", arr)
+        }
+    }
+
+    suspend fun importProfilesJson(root: JSONObject): Int = withContext(Dispatchers.IO) {
+        val arr = root.optJSONArray("profiles") ?: return@withContext 0
+        val current = _uiState.value
+        val existingIds = current.profiles.map { it.id }.toSet()
+        val restored = ArrayList<WireGuardProfileInfo>()
+        val keptIds = HashSet<String>()
+
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val rawId = o.optString("id").trim()
+            val safeId = rawId.replace(Regex("[^A-Za-z0-9_-]"), "").take(64)
+                .ifBlank { UUID.randomUUID().toString() }
+            val rawConf = o.optString("rawConfig", "")
+            if (rawConf.isBlank()) continue
+            val parsed = runCatching { Config.parse(BufferedReader(rawConf.reader())) }.getOrNull()
+                ?: continue
+            val name = o.optString("name", "WireGuard").trim().take(48).ifBlank { "WireGuard" }
+            val createdAt = o.optLong("createdAt", System.currentTimeMillis())
+            profileFile(safeId).writeText(rawConf)
+            val info = extractSafeInfo(safeId, name, parsed).copy(createdAt = createdAt)
+            restored.add(info)
+            keptIds.add(safeId)
+        }
+
+        if (restored.isEmpty() && arr.length() > 0) {
+            return@withContext 0
+        }
+
+        val connectedId = current.connectedProfileId
+        val disconnectNeeded = connectedId != null && connectedId !in keptIds &&
+            current.connectionState == VpnConnectionState.CONNECTED
+        if (disconnectNeeded) {
+            runCatching { backend.setState(tunnel, Tunnel.State.DOWN, activeRunningConfig) }
+            activeRunningConfig = null
+        }
+
+        existingIds.filter { it !in keptIds }.forEach { oldId ->
+            runCatching { profileFile(oldId).delete() }
+        }
+
+        persistProfiles(restored)
+        val wantedSelected = root.optString("selectedProfileId").takeIf { it.isNotBlank() && it != "null" }
+        val nextSelected = wantedSelected?.takeIf { id -> restored.any { it.id == id } }
+            ?: restored.firstOrNull()?.id
+        prefs.edit().apply {
+            if (nextSelected != null) putString(KEY_SELECTED_PROFILE_ID, nextSelected)
+            else remove(KEY_SELECTED_PROFILE_ID)
+        }.apply()
+
+        _uiState.value = _uiState.value.copy(
+            connectionState = if (disconnectNeeded) VpnConnectionState.DISCONNECTED else _uiState.value.connectionState,
+            connectedProfileId = if (disconnectNeeded) null else _uiState.value.connectedProfileId,
+            profiles = restored,
+            selectedProfileId = nextSelected,
+            rxBytes = if (disconnectNeeded) 0L else _uiState.value.rxBytes,
+            txBytes = if (disconnectNeeded) 0L else _uiState.value.txBytes,
+            errorMessage = null
+        )
+        restored.size
     }
 
     companion object {
         private const val PREFS_NAME = "xopener_wireguard_prefs"
-        private const val KEY_PROFILE_NAME = "wg_profile_name"
+        private const val KEY_LEGACY_PROFILE_NAME = "wg_profile_name"
+        private const val KEY_PROFILES_JSON = "wg_profiles_json"
+        private const val KEY_SELECTED_PROFILE_ID = "wg_selected_profile_id"
     }
 }

@@ -91,6 +91,70 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission()
     ) { _ -> }
 
+    private val pickDefaultDownloadFolderLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
+            viewModel.onDefaultDownloadFolderPicked(uri)
+        }
+    }
+
+    private val pickPerDownloadFolderLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
+            viewModel.onPerDownloadFolderPicked(uri)
+        }
+    }
+
+    private val pickVideoPlayerFolderLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
+            viewModel.onVideoPlayerFolderPicked(uri)
+        }
+    }
+
+    private val sitePermissionsLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        viewModel.onRuntimePermissionsResult(results)
+    }
+
+    private val exportSettingsBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            viewModel.exportSettingsBackup(uri)
+        }
+    }
+
+    private val importSettingsBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importSettingsBackup(uri)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED)
@@ -169,6 +233,27 @@ class MainActivity : ComponentActivity() {
                         ) {
                             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                         }
+                    },
+                    onPickDefaultDownloadFolder = {
+                        pickDefaultDownloadFolderLauncher.launch(null)
+                    },
+                    onPickPerDownloadFolder = {
+                        pickPerDownloadFolderLauncher.launch(null)
+                    },
+                    onPickVideoPlayerFolder = {
+                        pickVideoPlayerFolderLauncher.launch(null)
+                    },
+                    onRequestAndroidPermissions = { perms ->
+                        if (perms.isNotEmpty()) {
+                            sitePermissionsLauncher.launch(perms.toTypedArray())
+                        }
+                    },
+                    onExportSettingsBackup = {
+                        val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(Date())
+                        exportSettingsBackupLauncher.launch("xopener-yedek-$stamp.json")
+                    },
+                    onImportSettingsBackup = {
+                        importSettingsBackupLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
                     }
                 )
             }

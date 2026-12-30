@@ -30,11 +30,18 @@ import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PauseCircle
+import androidx.compose.material.icons.rounded.PlayCircle
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
+import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.UploadFile
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -51,11 +58,14 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
@@ -78,6 +88,12 @@ fun SettingsScreen(
     rememberSession: Boolean,
     pauseHistory: Boolean,
     autoUpdateProviders: Boolean,
+    hideAllMode: Boolean = false,
+    hideVideoDetector: Boolean = false,
+    hideVideoPlayer: Boolean = false,
+    askBeforeDownload: Boolean = true,
+    defaultDownloadFolderName: String = "İndirilenler",
+    hasCustomDownloadFolder: Boolean = false,
     adBlockSettings: AdBlockSettings,
     builtInDomainCount: Int,
     providers: List<AdBlockProvider>,
@@ -92,6 +108,11 @@ fun SettingsScreen(
     onToggleRememberSession: (Boolean) -> Unit,
     onTogglePauseHistory: (Boolean) -> Unit,
     onToggleAutoUpdateProviders: (Boolean) -> Unit,
+    onToggleHideVideoDetector: (Boolean) -> Unit = {},
+    onToggleHideVideoPlayer: (Boolean) -> Unit = {},
+    onToggleAskBeforeDownload: (Boolean) -> Unit = {},
+    onPickDefaultDownloadFolder: () -> Unit = {},
+    onResetDefaultDownloadFolder: () -> Unit = {},
     onToggleAdBlock: (Boolean) -> Unit,
     onToggleCosmetic: (Boolean) -> Unit,
     onTogglePopup: (Boolean) -> Unit,
@@ -102,12 +123,17 @@ fun SettingsScreen(
     onRemoveProvider: (id: String) -> Unit,
     onOpenHtmlSettings: () -> Unit,
     onOpenTxtSettings: () -> Unit,
-    onClearHistoryAndCache: () -> Unit
+    onClearHistoryAndCache: () -> Unit,
+    onOpenHiddenPrivacy: () -> Unit = {},
+    onExportSettingsBackup: () -> Unit = {},
+    onImportSettingsBackup: () -> Unit = {}
 ) {
     BackHandler { onClose() }
 
     var newProviderUrl by remember { mutableStateOf("") }
     var newProviderName by remember { mutableStateOf("") }
+    var versionTapCount by remember { mutableIntStateOf(0) }
+    var lastVersionTapMs by remember { mutableLongStateOf(0L) }
 
     Column(
         modifier = Modifier
@@ -194,9 +220,54 @@ fun SettingsScreen(
                     icon = Icons.Rounded.PauseCircle,
                     title = stringResource(R.string.settings_pause_history),
                     subtitle = stringResource(R.string.settings_pause_history_desc),
-                    checked = pauseHistory,
+                    checked = hideAllMode || pauseHistory,
+                    enabled = !hideAllMode,
                     testTag = "settings_pause_history_switch",
                     onCheckedChange = onTogglePauseHistory
+                )
+            }
+
+            // DOWNLOADS
+            SectionHeader(stringResource(R.string.settings_section_downloads))
+            SettingsCard {
+                SettingsToggleRow(
+                    icon = Icons.Rounded.Download,
+                    title = stringResource(R.string.settings_ask_before_download),
+                    subtitle = stringResource(R.string.settings_ask_before_download_desc),
+                    checked = askBeforeDownload,
+                    testTag = "settings_ask_before_download_switch",
+                    onCheckedChange = onToggleAskBeforeDownload
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                SettingsActionRow(
+                    icon = Icons.Rounded.FolderOpen,
+                    title = stringResource(R.string.settings_default_download_folder),
+                    subtitle = if (hasCustomDownloadFolder) {
+                        defaultDownloadFolderName
+                    } else {
+                        stringResource(R.string.download_folder_default)
+                    },
+                    testTag = "settings_default_download_folder_row",
+                    onClick = onPickDefaultDownloadFolder
+                )
+                if (hasCustomDownloadFolder) {
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    SettingsActionRow(
+                        icon = Icons.Rounded.Restore,
+                        title = stringResource(R.string.settings_default_download_folder_reset),
+                        subtitle = stringResource(R.string.download_folder_default),
+                        testTag = "settings_reset_download_folder_row",
+                        onClick = onResetDefaultDownloadFolder
+                    )
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                SettingsToggleRow(
+                    icon = Icons.Rounded.VisibilityOff,
+                    title = stringResource(R.string.settings_hide_video_detector),
+                    subtitle = stringResource(R.string.settings_hide_video_detector_desc),
+                    checked = hideVideoDetector,
+                    testTag = "settings_hide_video_detector_switch",
+                    onCheckedChange = onToggleHideVideoDetector
                 )
             }
 
@@ -484,24 +555,26 @@ fun SettingsScreen(
                 }
             }
 
-            // XOPENER HOME (HTML & TXT)
-            SectionHeader(stringResource(R.string.settings_section_xopener))
-            SettingsCard {
-                SettingsActionRow(
-                    icon = Icons.Rounded.Code,
-                    title = stringResource(R.string.settings_xopener_html_row),
-                    subtitle = htmlInfo.fileName,
-                    testTag = "settings_html_row",
-                    onClick = onOpenHtmlSettings
-                )
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                SettingsActionRow(
-                    icon = Icons.Rounded.Description,
-                    title = stringResource(R.string.settings_xopener_txt_row),
-                    subtitle = txtFileName,
-                    testTag = "settings_txt_row",
-                    onClick = onOpenTxtSettings
-                )
+            // XOPENER HOME (HTML & TXT) — hidden while Hide All master mode is active
+            if (!hideAllMode) {
+                SectionHeader(stringResource(R.string.settings_section_xopener))
+                SettingsCard {
+                    SettingsActionRow(
+                        icon = Icons.Rounded.Code,
+                        title = stringResource(R.string.settings_xopener_html_row),
+                        subtitle = htmlInfo.fileName,
+                        testTag = "settings_html_row",
+                        onClick = onOpenHtmlSettings
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    SettingsActionRow(
+                        icon = Icons.Rounded.Description,
+                        title = stringResource(R.string.settings_xopener_txt_row),
+                        subtitle = txtFileName.ifBlank { stringResource(R.string.sync_status_no_file) },
+                        testTag = "settings_txt_row",
+                        onClick = onOpenTxtSettings
+                    )
+                }
             }
 
             // PRIVACY
@@ -516,7 +589,130 @@ fun SettingsScreen(
                 )
             }
 
+            // BACKUP & RESTORE
+            SectionHeader(stringResource(R.string.settings_section_backup))
+            SettingsCard {
+                SettingsActionRow(
+                    icon = Icons.Rounded.Save,
+                    title = stringResource(R.string.settings_backup_export),
+                    subtitle = stringResource(R.string.settings_backup_export_desc),
+                    testTag = "settings_backup_export_row",
+                    onClick = onExportSettingsBackup
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                SettingsActionRow(
+                    icon = Icons.Rounded.UploadFile,
+                    title = stringResource(R.string.settings_backup_import),
+                    subtitle = stringResource(R.string.settings_backup_import_desc),
+                    testTag = "settings_backup_import_row",
+                    onClick = onImportSettingsBackup
+                )
+            }
+
+            // ABOUT (5-tap Version Info unlocks Hidden Privacy Options)
+            SectionHeader(stringResource(R.string.settings_section_about))
+            SettingsCard {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .clickable {
+                            val now = System.currentTimeMillis()
+                            if (now - lastVersionTapMs > 2_000L) {
+                                versionTapCount = 1
+                            } else {
+                                versionTapCount++
+                            }
+                            lastVersionTapMs = now
+                            if (versionTapCount >= 5) {
+                                versionTapCount = 0
+                                onOpenHiddenPrivacy()
+                            }
+                        }
+                        .padding(horizontal = 14.dp, vertical = 14.dp)
+                        .testTag("settings_version_info_row"),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Info,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.settings_version_title),
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = stringResource(R.string.settings_version_fake_value),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
             Spacer(modifier = Modifier.height(16.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun HiddenPrivacyScreen(
+    hideAllMode: Boolean,
+    onClose: () -> Unit,
+    onToggleHideAllMode: (Boolean) -> Unit
+) {
+    BackHandler { onClose() }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+    ) {
+        TopAppBar(
+            title = { Text(stringResource(R.string.hidden_privacy_title)) },
+            navigationIcon = {
+                IconButton(
+                    onClick = onClose,
+                    modifier = Modifier.testTag("hidden_privacy_back_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = stringResource(R.string.cd_back)
+                    )
+                }
+            },
+            colors = TopAppBarDefaults.topAppBarColors(
+                containerColor = MaterialTheme.colorScheme.background,
+                titleContentColor = MaterialTheme.colorScheme.onBackground,
+                navigationIconContentColor = MaterialTheme.colorScheme.onBackground
+            )
+        )
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            SettingsCard {
+                SettingsToggleRow(
+                    icon = Icons.Rounded.VisibilityOff,
+                    title = stringResource(R.string.hidden_privacy_hide_all),
+                    subtitle = stringResource(R.string.hidden_privacy_hide_all_desc),
+                    checked = hideAllMode,
+                    testTag = "hidden_privacy_hide_all_switch",
+                    onCheckedChange = onToggleHideAllMode
+                )
+            }
         }
     }
 }
@@ -557,6 +753,7 @@ private fun SettingsToggleRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .alpha(if (enabled) 1f else 0.45f)
             .clickable(enabled = enabled) { onCheckedChange(!checked) }
             .padding(horizontal = 14.dp, vertical = 12.dp)
             .testTag(testTag),
@@ -566,7 +763,7 @@ private fun SettingsToggleRow(
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.size(20.dp)
             )
             Spacer(modifier = Modifier.width(12.dp))
@@ -575,8 +772,7 @@ private fun SettingsToggleRow(
             Text(
                 text = title,
                 style = MaterialTheme.typography.bodyLarge,
-                color = if (enabled) MaterialTheme.colorScheme.onSurface
-                else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.45f)
+                color = MaterialTheme.colorScheme.onSurface
             )
             if (!subtitle.isNullOrBlank()) {
                 Text(

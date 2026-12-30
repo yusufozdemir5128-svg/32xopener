@@ -52,6 +52,9 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
+import android.webkit.CookieManager
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.media3.datasource.DefaultHttpDataSource
 import com.example.R
 import com.example.downloads.LocalViewerTarget
 import com.example.downloads.Media3DownloadInfra
@@ -62,7 +65,8 @@ import kotlinx.coroutines.withContext
 @Composable
 fun LocalMediaViewerOverlay(
     target: LocalViewerTarget,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    onOpenUrlInBrowser: (String) -> Unit = {}
 ) {
     BackHandler { onClose() }
 
@@ -81,6 +85,55 @@ fun LocalMediaViewerOverlay(
                         prepare()
                         playWhenReady = true
                     }
+                }
+                DisposableEffect(player) {
+                    onDispose { player.release() }
+                }
+                AndroidView(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .navigationBarsPadding(),
+                    factory = { ctx ->
+                        PlayerView(ctx).apply {
+                            this.player = player
+                            useController = true
+                            keepScreenOn = true
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT
+                            )
+                        }
+                    },
+                    update = { pv ->
+                        if (pv.player !== player) pv.player = player
+                    }
+                )
+            }
+            is LocalViewerTarget.RemoteVideo -> {
+                val context = LocalContext.current
+                val player = remember(target.url) {
+                    val cookies = runCatching { CookieManager.getInstance().getCookie(target.url) }.getOrNull()
+                    val headers = HashMap<String, String>()
+                    if (!target.userAgent.isNullOrBlank()) headers["User-Agent"] = target.userAgent
+                    if (!cookies.isNullOrBlank()) headers["Cookie"] = cookies
+                    if (target.pageUrl.isNotBlank()) headers["Referer"] = target.pageUrl
+                    val httpFactory = DefaultHttpDataSource.Factory()
+                        .setAllowCrossProtocolRedirects(true)
+                        .setDefaultRequestProperties(headers)
+                    val mediaItem = MediaItem.Builder()
+                        .setUri(target.url)
+                        .apply {
+                            if (target.mimeType.isNotBlank()) setMimeType(target.mimeType)
+                        }
+                        .build()
+                    ExoPlayer.Builder(context)
+                        .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
+                        .build()
+                        .apply {
+                            setMediaItem(mediaItem)
+                            prepare()
+                            playWhenReady = true
+                        }
                 }
                 DisposableEffect(player) {
                     onDispose { player.release() }
@@ -256,6 +309,21 @@ fun LocalMediaViewerOverlay(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
+            if (target is LocalViewerTarget.RemoteVideo) {
+                IconButton(
+                    onClick = {
+                        onClose()
+                        onOpenUrlInBrowser(target.url)
+                    },
+                    modifier = Modifier.testTag("viewer_open_in_browser_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                        contentDescription = stringResource(R.string.menu_open_external),
+                        tint = Color.White
+                    )
+                }
+            }
             if (target is LocalViewerTarget.ImageUri) {
                 IconButton(onClick = { /* double-tap resets zoom */ }) {
                     Icon(

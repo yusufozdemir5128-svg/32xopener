@@ -15,12 +15,18 @@ data class DetectedMedia(
     val title: String,
     val mimeType: String,
     val pageUrl: String,
-    val detectedAt: Long = System.currentTimeMillis()
+    val detectedAt: Long = System.currentTimeMillis(),
+    val sizeBytes: Long? = null,
+    val durationMs: Long? = null,
+    val qualityLabel: String? = null,
+    val isLikelyAd: Boolean = false,
+    val metadataLoaded: Boolean = false
 )
 
 enum class DownloadBackend {
     DOWNLOAD_MANAGER,
-    MEDIA3
+    MEDIA3,
+    SAF_CUSTOM
 }
 
 enum class DownloadStatus {
@@ -51,12 +57,34 @@ data class DownloadRecord(
     val errorMessage: String? = null
 )
 
+data class PendingDownloadRequest(
+    val id: String = UUID.randomUUID().toString(),
+    val url: String,
+    val suggestedFileName: String,
+    val mimeType: String,
+    val userAgent: String? = null,
+    val contentDisposition: String? = null,
+    val referer: String? = null,
+    val streamMedia: DetectedMedia? = null,
+    val targetTreeUri: String? = null,
+    val targetFolderLabel: String? = null,
+    val inlineTempFilePath: String? = null
+)
+
 sealed interface LocalViewerTarget {
     val title: String
 
     data class VideoUri(
         val uri: Uri,
         override val title: String
+    ) : LocalViewerTarget
+
+    data class RemoteVideo(
+        val url: String,
+        override val title: String,
+        val mimeType: String,
+        val pageUrl: String = "",
+        val userAgent: String? = null
     ) : LocalViewerTarget
 
     data class Media3Offline(

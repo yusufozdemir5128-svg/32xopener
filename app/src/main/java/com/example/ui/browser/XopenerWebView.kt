@@ -14,7 +14,9 @@ import android.view.InputDevice
 import android.view.MotionEvent
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
+import android.webkit.GeolocationPermissions
 import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
@@ -170,6 +172,56 @@ class XopenerFullscreenBridge(
     }
 }
 
+class XopenerDownloadBridge(
+    private val webView: WebView,
+    private val viewModel: BrowserViewModel
+) {
+    @JavascriptInterface
+    fun saveBase64Download(dataUrl: String, fileName: String, mimeType: String) {
+        if (dataUrl.isBlank()) return
+        webView.post {
+            viewModel.requestDataUrlDownload(
+                dataUrl = dataUrl,
+                fileName = fileName.takeIf { it.isNotBlank() },
+                mimeType = mimeType.takeIf { it.isNotBlank() }
+            )
+        }
+    }
+}
+
+class XopenerMediaBridge(
+    private val webView: WebView,
+    private val viewModel: BrowserViewModel,
+    private val tabId: String
+) {
+    @JavascriptInterface
+    fun onVideoDetected(
+        url: String,
+        titleHint: String,
+        width: Int,
+        height: Int,
+        durationSec: Double,
+        mimeHint: String
+    ) {
+        if (url.isBlank() || viewModel.isVideoDetectorEffectivelyHidden()) return
+        webView.post {
+            if (viewModel.isVideoDetectorEffectivelyHidden()) return@post
+            val pageUrl = viewModel.getTabUrl(tabId) ?: webView.url
+            MediaStreamDetector.detectFromDom(
+                rawUrl = url,
+                pageUrl = pageUrl,
+                titleHint = titleHint,
+                width = width,
+                height = height,
+                durationSec = durationSec,
+                mimeHint = mimeHint
+            )?.let { detected ->
+                viewModel.onMediaStreamDetected(tabId, detected)
+            }
+        }
+    }
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 fun createConfiguredWebView(
     context: Context,
@@ -186,7 +238,10 @@ fun createConfiguredWebView(
     // Keep LAYER_TYPE_NONE so Chromium renders directly on its GPU compositor without an extra offscreen FBO
     webView.overScrollMode = android.view.View.OVER_SCROLL_IF_CONTENT_SCROLLS
     webView.setBackgroundColor(Color.parseColor(if (darkMode) "#121212" else "#F4F5F8"))
+    webView.isFocusable = true
+    webView.isFocusableInTouchMode = true
     if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+        webView.defaultFocusHighlightEnabled = false
         webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
     }
 
@@ -211,8 +266,12 @@ fun createConfiguredWebView(
 
     BrowserViewModel.applyDarkModeToWebView(webView, darkMode)
 
-    // Clean "; wv" token so modern sites render their full mobile layout instead of degraded embedded fallbacks
-    val defaultUserAgent = settings.userAgentString.replace("; wv", "")
+    // Clean "; wv" and "Version/X.Y" tokens so Google & modern sites serve their latest Chrome mobile layout
+    val defaultUserAgent = settings.userAgentString
+        .replace("; wv", "")
+        .replace(Regex("\\s*Version/\\d+\\.\\d+\\s*"), " ")
+        .replace(Regex("\\s{2,}"), " ")
+        .trim()
     settings.userAgentString = defaultUserAgent
     webView.tag = defaultUserAgent
     if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
@@ -221,7 +280,8 @@ fun createConfiguredWebView(
 
     runCatching {
         CookieManager.getInstance().setAcceptCookie(true)
-        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false)
+        // Required for Google Sign-In, OAuth callbacks, One Tap, and reCAPTCHA
+        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
     }
 
     // SECURITY: Attach the Xopener native JS bridge ONLY on the dedicated local Home tab!
@@ -232,6 +292,10 @@ fun createConfiguredWebView(
         webView.addJavascriptInterface(XopenerAudioBridge(webView, viewModel, tab.id), "XopenerAudio")
         // Minimal non-privileged callback for video fullscreen / landscape orientation hints (including cross-origin iframes)
         webView.addJavascriptInterface(XopenerFullscreenBridge(webView, onOrientationHint), "XopenerFullscreen")
+        // Minimal non-privileged bridge so blob: / data: downloads work reliably on modern web apps
+        webView.addJavascriptInterface(XopenerDownloadBridge(webView, viewModel), "XopenerDownload")
+        // Minimal non-privileged bridge for IDM-style video element / resource sniffing
+        webView.addJavascriptInterface(XopenerMediaBridge(webView, viewModel, tab.id), "XopenerMedia")
         // Inject audio observer, background visibility guard, mouse click compat & fullscreen orientation bridge in ALL frames
         if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
             runCatching {
@@ -242,9 +306,10 @@ fun createConfiguredWebView(
                 )
             }
             runCatching {
+                val mouseBoot = if (hasHardwareMouseAttached()) "window.__xopHasMouse = true;\n" else ""
                 WebViewCompat.addDocumentStartJavaScript(
                     webView,
-                    AdBlockerEngine.MOUSE_COMPAT_JS,
+                    mouseBoot + AdBlockerEngine.MOUSE_COMPAT_JS,
                     setOf("*")
                 )
             }
@@ -252,6 +317,20 @@ fun createConfiguredWebView(
                 WebViewCompat.addDocumentStartJavaScript(
                     webView,
                     AdBlockerEngine.FULLSCREEN_ORIENTATION_JS,
+                    setOf("*")
+                )
+            }
+            runCatching {
+                WebViewCompat.addDocumentStartJavaScript(
+                    webView,
+                    AdBlockerEngine.DOWNLOAD_COMPAT_JS,
+                    setOf("*")
+                )
+            }
+            runCatching {
+                WebViewCompat.addDocumentStartJavaScript(
+                    webView,
+                    AdBlockerEngine.VIDEO_SNIFFER_JS,
                     setOf("*")
                 )
             }
@@ -327,8 +406,10 @@ fun createConfiguredWebView(
                 return viewModel.adBlocker.createEmptyBlockedResponse(uri)
             }
 
-            // Detect downloadable MP4 / HLS (.m3u8) / DASH (.mpd) streams (excludes YouTube & DRM)
-            if (!req.isForMainFrame || MediaStreamDetector.isDirectVideoPath(uri)) {
+            // Detect downloadable MP4 / HLS (.m3u8) / DASH (.mpd) / WebM / MOV / MKV streams (excludes YouTube & DRM)
+            if (!viewModel.isVideoDetectorEffectivelyHidden() &&
+                (!req.isForMainFrame || MediaStreamDetector.isDirectVideoPath(uri))
+            ) {
                 val pageUrl = viewModel.getTabUrl(tab.id)
                 MediaStreamDetector.detectStream(
                     requestUri = uri,
@@ -388,6 +469,34 @@ fun createConfiguredWebView(
                     }
                     true
                 }
+                "data" -> {
+                    if (!tab.isHome) {
+                        viewModel.requestDataUrlDownload(dataUrl = urlStr)
+                    }
+                    true
+                }
+                "blob" -> {
+                    if (!tab.isHome && view != null) {
+                        val safeUrl = org.json.JSONObject.quote(urlStr)
+                        val fetchJs = """
+                            (function(){
+                              try {
+                                fetch($safeUrl).then(function(r){ return r.blob(); }).then(function(b){
+                                  var fr = new FileReader();
+                                  fr.onloadend = function(){
+                                    if (fr.result && window.XopenerDownload && typeof window.XopenerDownload.saveBase64Download === 'function') {
+                                      window.XopenerDownload.saveBase64Download(String(fr.result), 'download', b.type || 'application/octet-stream');
+                                    }
+                                  };
+                                  fr.readAsDataURL(b);
+                                }).catch(function(){});
+                              } catch(e){}
+                            })();
+                        """.trimIndent()
+                        view.evaluateJavascript(fetchJs, null)
+                    }
+                    true
+                }
                 else -> {
                     // Block file://, content://, javascript: navigations from untrusted pages
                     true
@@ -420,6 +529,10 @@ fun createConfiguredWebView(
                     Uri.parse(url).host?.lowercase(Locale.ROOT)?.removePrefix("www.")
                 }.getOrNull()
                 injectPageEnhancements(view, url, currentPageHost, viewModel, tab.isHome)
+                val host = currentPageHost
+                if (host != null && viewModel.adBlocker.isOAuthHost(host)) {
+                    runCatching { CookieManager.getInstance().flush() }
+                }
                 viewModel.onTabPageFinished(
                     tabId = tab.id,
                     url = url,
@@ -532,19 +645,83 @@ fun createConfiguredWebView(
                 }
             }
 
-            // JS window.open() or clickjacked overlay: inspect destination aggressively
+            // Preserve window.opener / window.close() for Google Sign-In & OAuth dialogs using a real modal WebView popup
             val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+            val popupTargetHost = targetUrl?.let {
+                runCatching { Uri.parse(it).host?.lowercase(Locale.ROOT)?.removePrefix("www.") }.getOrNull()
+            }
+            val shouldOpenAsAuthDialog = isDialog ||
+                (popupTargetHost != null && viewModel.adBlocker.isOAuthHost(popupTargetHost))
+
+            if (shouldOpenAsAuthDialog && isUserGesture && !tab.isHome) {
+                val popupWv = createOAuthPopupWebView(
+                    context = context,
+                    defaultUserAgent = defaultUserAgent,
+                    darkMode = viewModel.webDarkMode.value,
+                    viewModel = viewModel,
+                    parentTabId = tab.id,
+                    pageHost = pageHost
+                )
+                viewModel.showPopupWebView(popupWv)
+                transport.webView = popupWv
+                resultMsg.sendToTarget()
+                return true
+            }
+
+            // JS window.open() inspector: preserves OAuth popups (navigated via real popup),
+            // forwards direct downloads, and blocks ad pop-unders.
             val tempWebView = WebView(context)
-            tempWebView.settings.javaScriptEnabled = false
+            tempWebView.settings.javaScriptEnabled = true
+            tempWebView.settings.domStorageEnabled = true
+            tempWebView.settings.userAgentString = defaultUserAgent
+            runCatching {
+                CookieManager.getInstance().setAcceptCookie(true)
+                CookieManager.getInstance().setAcceptThirdPartyCookies(tempWebView, true)
+            }
+            tempWebView.setDownloadListener { dlUrl, ua, cd, mime, _ ->
+                if (dlUrl.startsWith("http://", ignoreCase = true) ||
+                    dlUrl.startsWith("https://", ignoreCase = true)
+                ) {
+                    viewModel.requestDirectDownload(
+                        url = dlUrl,
+                        userAgent = ua,
+                        contentDisposition = cd,
+                        mimeType = mime,
+                        referer = view?.url
+                    )
+                }
+                viewModel.dismissPopupWebView(tempWebView)
+                tempWebView.destroy()
+            }
+            tempWebView.webChromeClient = object : WebChromeClient() {
+                override fun onCloseWindow(window: WebView?) {
+                    viewModel.dismissPopupWebView(window)
+                    runCatching { window?.destroy() }
+                }
+            }
             tempWebView.webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(
                     temp: WebView?,
                     req: WebResourceRequest?
                 ): Boolean {
                     val dest = req?.url?.toString().orEmpty()
+                    val destHost = req?.url?.host?.lowercase(Locale.ROOT)?.removePrefix("www.")
+                    if (destHost != null && viewModel.adBlocker.isOAuthHost(destHost)) {
+                        // Promote to a visible modal popup so window.opener.postMessage() completes!
+                        temp?.let { viewModel.showPopupWebView(it) }
+                        return false
+                    }
                     if (viewModel.adBlocker.shouldBlockPopup(dest, pageHost, isFromJsWindowOpen = !isRealAnchorTap)) {
                         viewModel.onPopupBlocked(tab.id, dest)
-                    } else if (dest.startsWith("http://") || dest.startsWith("https://")) {
+                        viewModel.dismissPopupWebView(temp)
+                        temp?.destroy()
+                        return true
+                    }
+                    if (dest.startsWith("http://") || dest.startsWith("https://")) {
+                        if (viewModel.adBlocker.looksLikeDownloadUrl(dest)) {
+                            // Let tempWebView load briefly so DownloadListener receives real headers/filename
+                            return false
+                        }
                         viewModel.openNewTab(
                             rawUrl = viewModel.upgradeToHttpsIfEnabled(dest),
                             makeActive = true,
@@ -552,13 +729,48 @@ fun createConfiguredWebView(
                             openedByWebPage = !tab.isHome
                         )
                     }
+                    viewModel.dismissPopupWebView(temp)
                     temp?.destroy()
                     return true
+                }
+
+                override fun onPageFinished(temp: WebView?, url: String?) {
+                    super.onPageFinished(temp, url)
+                    val h = url?.let { runCatching { Uri.parse(it).host?.lowercase(Locale.ROOT) }.getOrNull() }
+                    if (h != null && viewModel.adBlocker.isOAuthHost(h)) {
+                        runCatching { CookieManager.getInstance().flush() }
+                    }
                 }
             }
             transport.webView = tempWebView
             resultMsg.sendToTarget()
             return true
+        }
+
+        override fun onPermissionRequest(request: PermissionRequest?) {
+            val req = request ?: return
+            val originHost = req.origin?.host?.lowercase(Locale.ROOT)?.removePrefix("www.")
+                ?: currentHostFromWebView(webView)
+            if (originHost.isNullOrBlank()) {
+                req.deny()
+                return
+            }
+            viewModel.handleWebPermissionRequest(originHost, req)
+        }
+
+        override fun onGeolocationPermissionsShowPrompt(
+            origin: String?,
+            callback: GeolocationPermissions.Callback?
+        ) {
+            val cb = callback ?: return
+            val orig = origin ?: ""
+            val originHost = runCatching { Uri.parse(orig).host?.lowercase(Locale.ROOT)?.removePrefix("www.") }.getOrNull()
+                ?: currentHostFromWebView(webView)
+            if (originHost.isNullOrBlank()) {
+                cb.invoke(orig, false, false)
+                return
+            }
+            viewModel.handleGeolocationRequest(originHost, orig, cb)
         }
 
         override fun onShowCustomView(view: android.view.View?, callback: CustomViewCallback?) {
@@ -594,16 +806,14 @@ fun createConfiguredWebView(
         }
     }
 
-    // Long-press & right-click context menu for links, images, and videos
+    // Long-press & right-click context menu for links and images
     if (!tab.isHome) {
         var lastMouseX = -1f
         var lastMouseY = -1f
-        var lastTouchX = -1f
-        var lastTouchY = -1f
         var lastRightClickMs = 0L
         var consumingRightClick = false
 
-        val probeElementAtPoint: (WebView, Float, Float, Boolean) -> Unit = { wv, rawX, rawY, allowFallback ->
+        val probeElementAtPoint: (WebView, Float, Float) -> Unit = { wv, rawX, rawY ->
             val vw = wv.width.coerceAtLeast(1)
             val vh = wv.height.coerceAtLeast(1)
             val rx = (rawX / vw.toFloat()).coerceIn(0f, 1f)
@@ -649,29 +859,11 @@ fun createConfiguredWebView(
                       if (!img && a && a.querySelector) {
                         img = a.querySelector('img');
                       }
-                      var video = (el.tagName === 'VIDEO') ? el : (el.closest ? el.closest('video') : null);
-                      if (!video && el.parentElement && el.parentElement.querySelector) {
-                        var pv = el.parentElement.querySelector('video');
-                        if (pv) {
-                          var vr = pv.getBoundingClientRect();
-                          if (cx >= vr.left && cx <= vr.right && cy >= vr.top && cy <= vr.bottom) {
-                            video = pv;
-                          }
-                        }
-                      }
-                      var videoUrl = '';
-                      if (video) {
-                        videoUrl = String(video.currentSrc || video.src || '');
-                        if (!videoUrl && video.querySelector) {
-                          var srcEl = video.querySelector('source[src]');
-                          if (srcEl) videoUrl = String(srcEl.src || '');
-                        }
-                      }
                       var linkUrl = a && a.href ? String(a.href) : '';
                       var linkText = a ? String(a.innerText || a.textContent || a.title || a.getAttribute('aria-label') || '').trim().slice(0, 200) : '';
                       var imgUrl = img ? String(img.currentSrc || img.src || '') : '';
-                      if (!linkUrl && !imgUrl && !videoUrl) return null;
-                      return JSON.stringify({ linkUrl: linkUrl, linkText: linkText, imageUrl: imgUrl, videoUrl: videoUrl });
+                      if (!linkUrl && !imgUrl) return null;
+                      return JSON.stringify({ linkUrl: linkUrl, linkText: linkText, imageUrl: imgUrl });
                     }
                     return resolveAt(document, rx, ry) || '';
                   } catch(e) {
@@ -695,19 +887,14 @@ fun createConfiguredWebView(
                 val jsImg = parsedJson?.optString("imageUrl")?.takeIf {
                     it.startsWith("http://") || it.startsWith("https://")
                 }
-                val jsVideo = parsedJson?.optString("videoUrl")?.takeIf {
-                    it.startsWith("http://") || it.startsWith("https://")
-                }
 
-                if (!jsLink.isNullOrBlank() || !jsImg.isNullOrBlank() || !jsVideo.isNullOrBlank()) {
+                if (!jsLink.isNullOrBlank() || !jsImg.isNullOrBlank()) {
                     viewModel.showWebContextMenu(
                         linkUrl = jsLink?.let { viewModel.upgradeToHttpsIfEnabled(it) },
                         linkText = jsText,
-                        imageUrl = jsImg,
-                        videoUrl = jsVideo
+                        imageUrl = jsImg
                     )
-                } else if (allowFallback) {
-                    // Fallback to WebView hitTestResult (e.g. cross-origin iframes)
+                } else {
                     val hit = wv.hitTestResult
                     val extra = hit?.extra?.takeIf {
                         it.startsWith("http://") || it.startsWith("https://")
@@ -733,7 +920,7 @@ fun createConfiguredWebView(
             val now = android.os.SystemClock.elapsedRealtime()
             if (now - lastRightClickMs >= 250L) {
                 lastRightClickMs = now
-                probeElementAtPoint(wv, rawX, rawY, true)
+                probeElementAtPoint(wv, rawX, rawY)
             }
         }
 
@@ -791,16 +978,11 @@ fun createConfiguredWebView(
                     wv.requestFocusNodeHref(handler.obtainMessage())
                     true
                 }
-                WebView.HitTestResult.UNKNOWN_TYPE -> {
-                    if (lastTouchX >= 0f && lastTouchY >= 0f) {
-                        probeElementAtPoint(wv, lastTouchX, lastTouchY, false)
-                    }
-                    false
-                }
                 else -> false
             }
         }
 
+        var lastHoverJsMs = 0L
         webView.setOnGenericMotionListener { view, event ->
             val wv = view as? WebView ?: return@setOnGenericMotionListener false
             val isMouse = event.isFromSource(InputDevice.SOURCE_MOUSE) ||
@@ -813,6 +995,29 @@ fun createConfiguredWebView(
                 MotionEvent.ACTION_HOVER_ENTER -> {
                     lastMouseX = event.x
                     lastMouseY = event.y
+                    if (!wv.hasFocus()) {
+                        wv.requestFocus()
+                    }
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
+                        runCatching {
+                            if (wv.pointerIcon == null) {
+                                wv.pointerIcon = android.view.PointerIcon.getSystemIcon(
+                                    context,
+                                    android.view.PointerIcon.TYPE_ARROW
+                                )
+                            }
+                        }
+                    }
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (event.buttonState == 0 && now - lastHoverJsMs >= 120L && wv.width > 0 && wv.height > 0) {
+                        lastHoverJsMs = now
+                        val nx = (event.x / wv.width.toFloat()).coerceIn(0f, 1f)
+                        val ny = (event.y / wv.height.toFloat()).coerceIn(0f, 1f)
+                        wv.evaluateJavascript(
+                            "window.__xopNativeHover && window.__xopNativeHover($nx, $ny);",
+                            null
+                        )
+                    }
                     false
                 }
                 MotionEvent.ACTION_BUTTON_PRESS -> {
@@ -843,10 +1048,6 @@ fun createConfiguredWebView(
 
         @Suppress("ClickableViewAccessibility")
         webView.setOnTouchListener { view, event ->
-            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-                lastTouchX = event.x
-                lastTouchY = event.y
-            }
             val wv = view as? WebView ?: return@setOnTouchListener false
             val isMouse = event.isFromSource(InputDevice.SOURCE_MOUSE) ||
                 event.isFromSource(InputDevice.SOURCE_TOUCHPAD) ||
@@ -886,14 +1087,50 @@ fun createConfiguredWebView(
 
     webView.setDownloadListener(DownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
         val lower = url.lowercase(Locale.ROOT)
-        if (lower.startsWith("http://") || lower.startsWith("https://")) {
-            viewModel.startDirectDownload(
-                url = url,
-                userAgent = userAgent,
-                contentDisposition = contentDisposition,
-                mimeType = mimetype,
-                referer = webView.url
-            )
+        when {
+            lower.startsWith("http://") || lower.startsWith("https://") -> {
+                viewModel.requestDirectDownload(
+                    url = url,
+                    userAgent = userAgent,
+                    contentDisposition = contentDisposition,
+                    mimeType = mimetype,
+                    referer = webView.url
+                )
+            }
+            lower.startsWith("data:") -> {
+                viewModel.requestDataUrlDownload(
+                    dataUrl = url,
+                    fileName = contentDisposition?.let {
+                        android.webkit.URLUtil.guessFileName(url, it, mimetype)
+                    },
+                    mimeType = mimetype
+                )
+            }
+            lower.startsWith("blob:") -> {
+                val safeUrl = org.json.JSONObject.quote(url)
+                val safeMime = org.json.JSONObject.quote(mimetype.orEmpty())
+                val guessedName = android.webkit.URLUtil.guessFileName(url, contentDisposition, mimetype)
+                val safeName = org.json.JSONObject.quote(guessedName)
+                val fetchJs = """
+                    (function(){
+                      try {
+                        var u = $safeUrl;
+                        var m = $safeMime;
+                        var n = $safeName;
+                        fetch(u).then(function(r){ return r.blob(); }).then(function(b){
+                          var fr = new FileReader();
+                          fr.onloadend = function(){
+                            if (fr.result && window.XopenerDownload && typeof window.XopenerDownload.saveBase64Download === 'function') {
+                              window.XopenerDownload.saveBase64Download(String(fr.result), n, b.type || m || 'application/octet-stream');
+                            }
+                          };
+                          fr.readAsDataURL(b);
+                        }).catch(function(){});
+                      } catch(e){}
+                    })();
+                """.trimIndent()
+                webView.evaluateJavascript(fetchJs, null)
+            }
         }
     })
 
@@ -931,7 +1168,25 @@ private fun injectPageEnhancements(
     }
     view.evaluateJavascript(AdBlockerEngine.AUDIO_MONITOR_JS, null)
     view.evaluateJavascript(AdBlockerEngine.MOUSE_COMPAT_JS, null)
+    if (hasHardwareMouseAttached()) {
+        view.evaluateJavascript("window.__xopSetMousePresent && window.__xopSetMousePresent(true);", null)
+    }
     view.evaluateJavascript(AdBlockerEngine.FULLSCREEN_ORIENTATION_JS, null)
+    view.evaluateJavascript(AdBlockerEngine.DOWNLOAD_COMPAT_JS, null)
+    if (!viewModel.isVideoDetectorEffectivelyHidden()) {
+        view.evaluateJavascript(AdBlockerEngine.VIDEO_SNIFFER_JS, null)
+    }
+}
+
+private fun hasHardwareMouseAttached(): Boolean {
+    return runCatching {
+        InputDevice.getDeviceIds().any { id ->
+            val dev = InputDevice.getDevice(id) ?: return@any false
+            val sources = dev.sources
+            (sources and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE ||
+                (sources and InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD
+        }
+    }.getOrDefault(false)
 }
 
 fun setWebViewDesktopMode(webView: WebView, enabled: Boolean) {
@@ -953,4 +1208,75 @@ private fun launchExternalIntent(context: Context, intent: Intent, onMessage: (S
     } catch (_: ActivityNotFoundException) {
         onMessage("Bağlantıyı açacak uygulama bulunamadı")
     }
+}
+
+private fun currentHostFromWebView(webView: WebView): String? {
+    val u = webView.url ?: return null
+    return runCatching { Uri.parse(u).host?.lowercase(Locale.ROOT)?.removePrefix("www.") }.getOrNull()
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+private fun createOAuthPopupWebView(
+    context: Context,
+    defaultUserAgent: String,
+    darkMode: Boolean,
+    viewModel: BrowserViewModel,
+    parentTabId: String,
+    pageHost: String?
+): WebView {
+    val popup = WebView(context)
+    popup.setBackgroundColor(Color.parseColor(if (darkMode) "#121212" else "#FFFFFF"))
+    popup.settings.apply {
+        javaScriptEnabled = true
+        domStorageEnabled = true
+        databaseEnabled = true
+        javaScriptCanOpenWindowsAutomatically = true
+        setSupportMultipleWindows(false)
+        useWideViewPort = true
+        loadWithOverviewMode = true
+        userAgentString = defaultUserAgent
+        allowFileAccess = false
+        allowContentAccess = false
+        mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+    }
+    BrowserViewModel.applyDarkModeToWebView(popup, darkMode)
+    runCatching {
+        CookieManager.getInstance().setAcceptCookie(true)
+        CookieManager.getInstance().setAcceptThirdPartyCookies(popup, true)
+    }
+    popup.webChromeClient = object : WebChromeClient() {
+        override fun onCloseWindow(window: WebView?) {
+            viewModel.dismissPopupWebView(window ?: popup)
+            runCatching { popup.destroy() }
+        }
+    }
+    popup.webViewClient = object : WebViewClient() {
+        override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+            val uri = request?.url ?: return false
+            val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+            return if (scheme == "http" || scheme == "https") false else true
+        }
+
+        override fun onPageFinished(view: WebView?, url: String?) {
+            super.onPageFinished(view, url)
+            val h = url?.let { runCatching { Uri.parse(it).host?.lowercase(Locale.ROOT) }.getOrNull() }
+            if (h != null && (viewModel.adBlocker.isOAuthHost(h) || (pageHost != null && h.endsWith(pageHost)))) {
+                runCatching { CookieManager.getInstance().flush() }
+            }
+        }
+    }
+    popup.setDownloadListener { dlUrl, ua, cd, mime, _ ->
+        if (dlUrl.startsWith("http://", ignoreCase = true) || dlUrl.startsWith("https://", ignoreCase = true)) {
+            viewModel.requestDirectDownload(
+                url = dlUrl,
+                userAgent = ua,
+                contentDisposition = cd,
+                mimeType = mime,
+                referer = popup.url ?: parentTabId
+            )
+            viewModel.dismissPopupWebView(popup)
+            runCatching { popup.destroy() }
+        }
+    }
+    return popup
 }

@@ -1,6 +1,9 @@
 package com.example.ui.browser
 
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -19,6 +22,11 @@ import androidx.compose.material.icons.rounded.Cookie
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.LocationOn
+import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -40,19 +48,29 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.SiteDataEntry
 import com.example.data.SiteDataManager
+import com.example.data.SitePermissionDecision
+import com.example.data.SitePermissionType
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SiteDataSheet(
     activeUrl: String?,
     knownHosts: List<String>,
+    sitePermissions: Map<SitePermissionType, SitePermissionDecision> = emptyMap(),
+    androidPermissionsGranted: Map<SitePermissionType, Boolean> = emptyMap(),
+    onSetSitePermission: (host: String, type: SitePermissionType, decision: SitePermissionDecision) -> Unit = { _, _, _ -> },
+    onRequestOsPermission: (SitePermissionType) -> Unit = {},
     onDismiss: () -> Unit,
     onSiteCleared: (host: String) -> Unit,
     onAllCleared: () -> Unit
@@ -195,6 +213,47 @@ fun SiteDataSheet(
                             }
                         }
                     }
+
+                    // Per-site Permissions section (Camera, Microphone, Location, Protected Media)
+                    Text(
+                        text = stringResource(R.string.site_permissions_title),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            SitePermissionType.entries.forEachIndexed { idx, permType ->
+                                val decision = sitePermissions[permType] ?: SitePermissionDecision.ASK
+                                val osGranted = androidPermissionsGranted[permType] ?: true
+                                SitePermissionRow(
+                                    host = site.host,
+                                    type = permType,
+                                    decision = decision,
+                                    osGranted = osGranted,
+                                    onDecisionChange = { next ->
+                                        onSetSitePermission(site.host, permType, next)
+                                    },
+                                    onRequestOsPermission = { onRequestOsPermission(permType) }
+                                )
+                                if (idx < SitePermissionType.entries.lastIndex) {
+                                    HorizontalDivider(
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                        thickness = 0.5.dp
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 }
 
@@ -305,6 +364,158 @@ fun SiteDataSheet(
                         Text(stringResource(R.string.site_data_clear_all))
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SitePermissionRow(
+    host: String,
+    type: SitePermissionType,
+    decision: SitePermissionDecision,
+    osGranted: Boolean,
+    onDecisionChange: (SitePermissionDecision) -> Unit,
+    onRequestOsPermission: () -> Unit
+) {
+    val icon = when (type) {
+        SitePermissionType.CAMERA -> Icons.Rounded.Videocam
+        SitePermissionType.MICROPHONE -> Icons.Rounded.Mic
+        SitePermissionType.LOCATION -> Icons.Rounded.LocationOn
+        SitePermissionType.PROTECTED_MEDIA -> Icons.Rounded.Shield
+    }
+    val label = when (type) {
+        SitePermissionType.CAMERA -> stringResource(R.string.site_perm_camera)
+        SitePermissionType.MICROPHONE -> stringResource(R.string.site_perm_microphone)
+        SitePermissionType.LOCATION -> stringResource(R.string.site_perm_location)
+        SitePermissionType.PROTECTED_MEDIA -> stringResource(R.string.site_perm_protected_media)
+    }
+    val showOsWarning = !osGranted && type.androidPermissions.isNotEmpty()
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = when (decision) {
+                    SitePermissionDecision.ALLOW -> Color(0xFF4ADE80)
+                    SitePermissionDecision.BLOCK -> MaterialTheme.colorScheme.error
+                    SitePermissionDecision.ASK -> MaterialTheme.colorScheme.onSurfaceVariant
+                },
+                modifier = Modifier.size(18.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (showOsWarning) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { onRequestOsPermission() }
+                            .padding(vertical = 2.dp)
+                            .testTag("site_perm_os_grant_${type.key}")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Warning,
+                            contentDescription = null,
+                            tint = Color(0xFFFBBF24),
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Text(
+                            text = stringResource(R.string.site_perm_grant_android),
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = Color(0xFFFBBF24)
+                        )
+                    }
+                }
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            PermissionChoiceChip(
+                text = stringResource(R.string.site_perm_allow),
+                selected = decision == SitePermissionDecision.ALLOW,
+                activeColor = Color(0xFF22C55E),
+                onClick = { onDecisionChange(SitePermissionDecision.ALLOW) },
+                testTag = "site_perm_${type.key}_allow",
+                modifier = Modifier.weight(1f)
+            )
+            PermissionChoiceChip(
+                text = stringResource(R.string.site_perm_ask),
+                selected = decision == SitePermissionDecision.ASK,
+                activeColor = MaterialTheme.colorScheme.primary,
+                onClick = { onDecisionChange(SitePermissionDecision.ASK) },
+                testTag = "site_perm_${type.key}_ask",
+                modifier = Modifier.weight(1f)
+            )
+            PermissionChoiceChip(
+                text = stringResource(R.string.site_perm_block),
+                selected = decision == SitePermissionDecision.BLOCK,
+                activeColor = MaterialTheme.colorScheme.error,
+                onClick = { onDecisionChange(SitePermissionDecision.BLOCK) },
+                testTag = "site_perm_${type.key}_block",
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun PermissionChoiceChip(
+    text: String,
+    selected: Boolean,
+    activeColor: Color,
+    onClick: () -> Unit,
+    testTag: String,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .height(48.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .clickable { onClick() }
+            .testTag(testTag),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = if (selected) activeColor.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surfaceContainer,
+            border = BorderStroke(
+                width = if (selected) 1.dp else 0.75.dp,
+                color = if (selected) activeColor.copy(alpha = 0.85f) else MaterialTheme.colorScheme.outlineVariant
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(34.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Text(
+                    text = text,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontSize = 11.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                    ),
+                    color = if (selected) activeColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
     }

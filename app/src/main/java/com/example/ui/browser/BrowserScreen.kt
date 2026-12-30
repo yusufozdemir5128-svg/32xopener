@@ -71,18 +71,22 @@ import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.VpnKey
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Snackbar
@@ -131,6 +135,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.zIndex
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -139,6 +145,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.BrowserTab
 import com.example.data.SiteDataManager
+import com.example.data.SitePermissionType
 import com.example.downloads.DownloadStatus
 import com.example.vpn.VpnConnectionState
 import kotlinx.coroutines.delay
@@ -155,7 +162,13 @@ fun BrowserScreen(
     onOpenLocalFile: () -> Unit = {},
     onImportVpnConfig: () -> Unit = {},
     onRequestVpnPermission: () -> Unit = {},
-    onRequestNotificationPermission: () -> Unit = {}
+    onRequestNotificationPermission: () -> Unit = {},
+    onPickDefaultDownloadFolder: () -> Unit = {},
+    onPickPerDownloadFolder: () -> Unit = {},
+    onPickVideoPlayerFolder: () -> Unit = {},
+    onRequestAndroidPermissions: (List<String>) -> Unit = {},
+    onExportSettingsBackup: () -> Unit = {},
+    onImportSettingsBackup: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val hostView = LocalView.current
@@ -203,6 +216,30 @@ fun BrowserScreen(
     val showDetectedMediaSheet by viewModel.showDetectedMediaSheet.collectAsStateWithLifecycle()
     val showVpnSheet by viewModel.showVpnSheet.collectAsStateWithLifecycle()
     val localViewerTarget by viewModel.localViewerTarget.collectAsStateWithLifecycle()
+    val hideAllMode by viewModel.hideAllMode.collectAsStateWithLifecycle()
+    val showHiddenPrivacyScreen by viewModel.showHiddenPrivacyScreen.collectAsStateWithLifecycle()
+    val hideVideoDetector by viewModel.hideVideoDetector.collectAsStateWithLifecycle()
+    val hideVideoPlayer by viewModel.hideVideoPlayer.collectAsStateWithLifecycle()
+    val askBeforeDownload by viewModel.askBeforeDownload.collectAsStateWithLifecycle()
+    val defaultDownloadTreeUri by viewModel.defaultDownloadTreeUri.collectAsStateWithLifecycle()
+    val defaultDownloadFolderName by viewModel.defaultDownloadFolderName.collectAsStateWithLifecycle()
+    val pendingDownload by viewModel.pendingDownload.collectAsStateWithLifecycle()
+    val pendingVpnImport by viewModel.pendingVpnImport.collectAsStateWithLifecycle()
+    val videoPlayerActive by viewModel.videoPlayerActive.collectAsStateWithLifecycle()
+    val videoPlayerFolderUri by viewModel.videoPlayerFolderUri.collectAsStateWithLifecycle()
+    val videoPlayerFolderName by viewModel.videoPlayerFolderName.collectAsStateWithLifecycle()
+    val videoPlayerItems by viewModel.videoPlayerItems.collectAsStateWithLifecycle()
+    val videoPlayerWatchedKeys by viewModel.videoPlayerWatchedKeys.collectAsStateWithLifecycle()
+    val videoPlayerLoading by viewModel.videoPlayerLoading.collectAsStateWithLifecycle()
+    val pendingWebPermissionPrompt by viewModel.pendingWebPermissionPrompt.collectAsStateWithLifecycle()
+    val sitePermissionVersion by viewModel.sitePermissionVersion.collectAsStateWithLifecycle()
+    val popupWebView by viewModel.popupWebView.collectAsStateWithLifecycle()
+
+    val effectiveHideVideoDetector = hideVideoDetector
+    val effectiveHideVideoPlayer = hideAllMode || hideVideoPlayer
+    val effectiveDownloads = remember(downloads, hideAllMode) {
+        if (hideAllMode) emptyList() else downloads
+    }
 
     val activeTab = remember(tabs, activeTabId) {
         tabs.firstOrNull { it.id == activeTabId } ?: tabs.first()
@@ -210,8 +247,9 @@ fun BrowserScreen(
     val currentDetectedMedia = remember(detectedMediaByTab, activeTab.id) {
         detectedMediaByTab[activeTab.id].orEmpty()
     }
-    val activeDownloadsCount = remember(downloads) {
-        downloads.count { it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.DOWNLOADING }
+    val activeDownloadsCount = remember(downloads, hideAllMode) {
+        if (hideAllMode) 0
+        else downloads.count { it.status == DownloadStatus.QUEUED || it.status == DownloadStatus.DOWNLOADING }
     }
     val isVpnConnected = vpnState.connectionState == VpnConnectionState.CONNECTED
     val currentHost = remember(activeTab.url, activeTab.isHome, activeTab.isNewTab) {
@@ -404,6 +442,12 @@ fun BrowserScreen(
                 is BrowserUiEvent.RequestImportVpnConfig -> onImportVpnConfig()
                 is BrowserUiEvent.RequestNotificationPermission -> onRequestNotificationPermission()
                 is BrowserUiEvent.RequestVpnConnectPermission -> onRequestVpnPermission()
+                is BrowserUiEvent.RequestPickDefaultDownloadFolder -> onPickDefaultDownloadFolder()
+                is BrowserUiEvent.RequestPickPerDownloadFolder -> onPickPerDownloadFolder()
+                is BrowserUiEvent.RequestPickVideoPlayerFolder -> onPickVideoPlayerFolder()
+                is BrowserUiEvent.RequestAndroidPermissions -> onRequestAndroidPermissions(event.permissions)
+                is BrowserUiEvent.RequestExportSettingsBackup -> onExportSettingsBackup()
+                is BrowserUiEvent.RequestImportSettingsBackup -> onImportSettingsBackup()
             }
         }
     }
@@ -476,7 +520,7 @@ fun BrowserScreen(
 
     BackHandler(
         enabled = fullscreenView == null && !jsLockActive && !showSettingsScreen &&
-            !showDownloadsScreen && localViewerTarget == null &&
+            !showHiddenPrivacyScreen && !showDownloadsScreen && localViewerTarget == null && !videoPlayerActive &&
             (activeTab.canGoBack || !activeTab.isHome)
     ) {
         viewModel.triggerBack()
@@ -527,17 +571,27 @@ fun BrowserScreen(
                 activeDownloadsCount = activeDownloadsCount,
                 isVpnConnected = isVpnConnected,
                 showOverflowMenu = showOverflowMenu,
+                hideAllMode = hideAllMode,
+                hideVideoPlayer = effectiveHideVideoPlayer,
+                videoPlayerActive = videoPlayerActive,
                 onSelectTab = {
                     clearOmniboxFocus()
+                    viewModel.closeVideoPlayerTab()
                     viewModel.selectTab(it)
                 },
                 onCloseTab = {
                     clearOmniboxFocus()
+                    viewModel.closeVideoPlayerTab()
                     viewModel.closeTab(it)
                 },
                 onNewTab = {
                     clearOmniboxFocus()
+                    viewModel.closeVideoPlayerTab()
                     viewModel.openBlankNewTab()
+                },
+                onOpenVideoPlayer = {
+                    clearOmniboxFocus()
+                    viewModel.openVideoPlayerTab()
                 },
                 onOmniboxTextChange = { omniboxText = it },
                 onOmniboxFocusChange = { focused ->
@@ -594,6 +648,7 @@ fun BrowserScreen(
                 onHome = {
                     showOverflowMenu = false
                     clearOmniboxFocus()
+                    viewModel.closeVideoPlayerTab()
                     viewModel.openHomeTab()
                 },
                 onOpenHistory = {
@@ -726,7 +781,8 @@ fun BrowserScreen(
                         omniboxText = ""
                         runCatching { omniboxFocusRequester.requestFocus() }
                         keyboardController?.show()
-                    }
+                    },
+                    showXopenerShortcut = !hideAllMode
                 )
             }
 
@@ -749,7 +805,8 @@ fun BrowserScreen(
 
             // Floating detected-media download pill (MP4 / HLS / DASH, excludes YouTube & DRM)
             AnimatedVisibility(
-                visible = currentDetectedMedia.isNotEmpty() && !activeTab.isHome && !activeTab.isNewTab,
+                visible = !effectiveHideVideoDetector && !videoPlayerActive &&
+                    currentDetectedMedia.isNotEmpty() && !activeTab.isHome && !activeTab.isNewTab,
                 enter = fadeIn(),
                 exit = fadeOut(),
                 modifier = Modifier
@@ -782,6 +839,26 @@ fun BrowserScreen(
                         )
                     }
                 }
+            }
+
+            // Permanent Video Player gallery tab overlay (keeps bottom dock visible & never spawns a WebView)
+            if (videoPlayerActive && !effectiveHideVideoPlayer) {
+                VideoPlayerScreen(
+                    folderUri = videoPlayerFolderUri,
+                    folderName = videoPlayerFolderName,
+                    videos = videoPlayerItems,
+                    watchedKeys = videoPlayerWatchedKeys,
+                    isLoading = videoPlayerLoading,
+                    onClose = { viewModel.closeVideoPlayerTab() },
+                    onPickFolder = { viewModel.requestPickVideoPlayerFolder() },
+                    onRefreshFolder = { viewModel.refreshVideoPlayerFolder() },
+                    onOpenVideo = { item -> viewModel.openGalleryVideo(item) },
+                    onRandomUnwatched = { viewModel.openRandomUnwatchedVideo() },
+                    onResetWatched = { viewModel.resetVideoPlayerWatchedDots() },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .zIndex(50f)
+                )
             }
         }
     }
@@ -846,7 +923,7 @@ fun BrowserScreen(
 
     if (showTabsSheet) {
         TabsSheet(
-            tabs = tabs,
+            tabs = if (hideAllMode) tabs.filterNot { it.isHome } else tabs,
             activeTabId = activeTab.id,
             canUndoClosedTab = canUndoClosedTab,
             onDismiss = { viewModel.setShowTabsSheet(false) },
@@ -873,9 +950,26 @@ fun BrowserScreen(
             (tabs.mapNotNull { SiteDataManager.extractHost(it.url) } +
                 history.mapNotNull { SiteDataManager.extractHost(it.url) }).distinct()
         }
+        val activeHost = remember(activeTab.url, activeTab.isHome, activeTab.isNewTab) {
+            if (activeTab.isHome || activeTab.isNewTab) null else SiteDataManager.extractHost(activeTab.url)
+        }
+        val sitePerms = remember(activeHost, sitePermissionVersion) {
+            if (activeHost != null) viewModel.getSitePermissions(activeHost) else emptyMap()
+        }
+        val osPerms = remember(sitePermissionVersion) {
+            SitePermissionType.entries.associateWith { viewModel.isAndroidPermissionGranted(it) }
+        }
         SiteDataSheet(
             activeUrl = if (activeTab.isHome || activeTab.isNewTab) null else activeTab.url,
             knownHosts = knownHosts,
+            sitePermissions = sitePerms,
+            androidPermissionsGranted = osPerms,
+            onSetSitePermission = { host, type, decision ->
+                viewModel.setSitePermission(host, type, decision)
+            },
+            onRequestOsPermission = { type ->
+                viewModel.requestOsPermissionsForType(type)
+            },
             onDismiss = { viewModel.setShowSiteDataSheet(false) },
             onSiteCleared = { host ->
                 viewModel.reloadTabsMatchingHost(host)
@@ -885,6 +979,97 @@ fun BrowserScreen(
                 viewModel.showMessage(context.getString(R.string.site_data_all_cleared_toast))
             }
         )
+    }
+
+    pendingWebPermissionPrompt?.let { prompt ->
+        val labels = prompt.types.map { type ->
+            when (type) {
+                SitePermissionType.CAMERA -> stringResource(R.string.site_perm_camera)
+                SitePermissionType.MICROPHONE -> stringResource(R.string.site_perm_microphone)
+                SitePermissionType.LOCATION -> stringResource(R.string.site_perm_location)
+                SitePermissionType.PROTECTED_MEDIA -> stringResource(R.string.site_perm_protected_media)
+            }
+        }.joinToString(", ")
+        AlertDialog(
+            onDismissRequest = { viewModel.resolvePendingWebPermissionPrompt(allow = false) },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            title = {
+                Text(stringResource(R.string.site_perm_prompt_title, prompt.host))
+            },
+            text = {
+                Text(stringResource(R.string.site_perm_prompt_desc, labels))
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { viewModel.resolvePendingWebPermissionPrompt(allow = false) },
+                    modifier = Modifier.testTag("web_perm_block_button")
+                ) {
+                    Text(stringResource(R.string.site_perm_block))
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { viewModel.resolvePendingWebPermissionPrompt(allow = true) },
+                    modifier = Modifier.testTag("web_perm_allow_button")
+                ) {
+                    Text(stringResource(R.string.site_perm_allow))
+                }
+            }
+        )
+    }
+
+    popupWebView?.let { popupWv ->
+        Dialog(
+            onDismissRequest = { viewModel.dismissPopupWebView(popupWv) },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 12.dp, vertical = 28.dp)
+            ) {
+                Column(modifier = Modifier.fillMaxSize()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = popupWv.url?.let {
+                                runCatching { Uri.parse(it).host }.getOrNull()
+                            } ?: stringResource(R.string.oauth_popup_title),
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = { viewModel.dismissPopupWebView(popupWv) },
+                            modifier = Modifier.testTag("oauth_popup_close_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = stringResource(R.string.oauth_popup_close)
+                            )
+                        }
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    AndroidView(
+                        factory = {
+                            (popupWv.parent as? ViewGroup)?.removeView(popupWv)
+                            popupWv
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                    )
+                }
+            }
+        }
     }
 
     contextMenuState?.let { ctxState ->
@@ -918,7 +1103,7 @@ fun BrowserScreen(
                 viewModel.showMessage(context.getString(R.string.ctx_image_url_copied))
             },
             onDownloadImage = { imgUrl ->
-                viewModel.startDirectDownload(
+                viewModel.requestDirectDownload(
                     url = imgUrl,
                     userAgent = webViews[activeTab.id]?.settings?.userAgentString,
                     referer = activeTab.url.takeIf { it.startsWith("http") }
@@ -943,12 +1128,25 @@ fun BrowserScreen(
         )
     }
 
-    if (showDetectedMediaSheet) {
+    if (showDetectedMediaSheet && !effectiveHideVideoDetector) {
         DetectedMediaSheet(
             streams = currentDetectedMedia,
             onDismiss = { viewModel.setShowDetectedMediaSheet(false) },
+            onRequestMetadata = {
+                viewModel.fetchMetadataForTab(
+                    tabId = activeTab.id,
+                    userAgent = webViews[activeTab.id]?.settings?.userAgentString
+                )
+            },
+            onPreview = { media ->
+                viewModel.setShowDetectedMediaSheet(false)
+                viewModel.previewDetectedMedia(
+                    media = media,
+                    userAgent = webViews[activeTab.id]?.settings?.userAgentString
+                )
+            },
             onDownload = { media ->
-                viewModel.startMediaStreamDownload(
+                viewModel.requestMediaStreamDownload(
                     media = media,
                     pageTitle = activeTab.title,
                     userAgent = webViews[activeTab.id]?.settings?.userAgentString
@@ -962,13 +1160,39 @@ fun BrowserScreen(
         )
     }
 
-    if (showVpnSheet) {
+    pendingDownload?.let { request ->
+        DownloadConfirmDialog(
+            request = request,
+            defaultFolderLabel = if (defaultDownloadTreeUri != null) {
+                defaultDownloadFolderName
+            } else {
+                stringResource(R.string.download_folder_default)
+            },
+            hasDefaultCustomFolder = defaultDownloadTreeUri != null,
+            onDismiss = { viewModel.dismissPendingDownload() },
+            onPickFolder = { viewModel.requestPickPerDownloadFolder() },
+            onResetToDownloads = { viewModel.resetPendingDownloadFolderToDefault() },
+            onConfirm = { fileName -> viewModel.confirmPendingDownload(fileName) }
+        )
+    }
+
+    if (showVpnSheet && !hideAllMode) {
         VpnSheet(
             state = vpnState,
             onDismiss = { viewModel.setShowVpnSheet(false) },
             onToggleVpn = { enable -> viewModel.toggleVpn(enable) },
-            onImportConfig = { viewModel.requestImportVpnConfig() },
-            onRemoveConfig = { viewModel.removeVpnProfile() }
+            onSelectProfile = { id -> viewModel.selectVpnProfile(id) },
+            onRenameProfile = { id, name -> viewModel.renameVpnProfile(id, name) },
+            onRemoveProfile = { id -> viewModel.removeVpnProfile(id) },
+            onImportConfig = { viewModel.requestImportVpnConfig() }
+        )
+    }
+
+    pendingVpnImport?.let { pending ->
+        VpnImportNicknameDialog(
+            pending = pending,
+            onDismiss = { viewModel.dismissPendingVpnImport() },
+            onSave = { nickname -> viewModel.confirmImportVpnProfile(nickname) }
         )
     }
 
@@ -981,6 +1205,16 @@ fun BrowserScreen(
             rememberSession = rememberSession,
             pauseHistory = pauseHistory,
             autoUpdateProviders = autoUpdateProviders,
+            hideAllMode = hideAllMode,
+            hideVideoDetector = hideVideoDetector,
+            hideVideoPlayer = hideVideoPlayer,
+            askBeforeDownload = askBeforeDownload,
+            defaultDownloadFolderName = if (defaultDownloadTreeUri != null) {
+                defaultDownloadFolderName
+            } else {
+                stringResource(R.string.download_folder_default)
+            },
+            hasCustomDownloadFolder = defaultDownloadTreeUri != null,
             adBlockSettings = adBlockSettings,
             builtInDomainCount = viewModel.adBlocker.getBuiltInDomainCount(),
             providers = adBlockProviders,
@@ -995,6 +1229,11 @@ fun BrowserScreen(
             onToggleRememberSession = { viewModel.setRememberSession(it) },
             onTogglePauseHistory = { viewModel.setPauseHistory(it) },
             onToggleAutoUpdateProviders = { viewModel.setAutoUpdateProviders(it) },
+            onToggleHideVideoDetector = { viewModel.setHideVideoDetector(it) },
+            onToggleHideVideoPlayer = { viewModel.setHideVideoPlayer(it) },
+            onToggleAskBeforeDownload = { viewModel.setAskBeforeDownload(it) },
+            onPickDefaultDownloadFolder = { viewModel.requestPickDefaultDownloadFolder() },
+            onResetDefaultDownloadFolder = { viewModel.resetDefaultDownloadFolder() },
             onToggleAdBlock = { viewModel.setAdBlockEnabled(it) },
             onToggleCosmetic = { viewModel.setCosmeticFilterEnabled(it) },
             onTogglePopup = { viewModel.setPopupBlockEnabled(it) },
@@ -1005,13 +1244,24 @@ fun BrowserScreen(
             onRemoveProvider = { id -> viewModel.removeAdBlockProvider(id) },
             onOpenHtmlSettings = { viewModel.setShowHtmlSheet(true) },
             onOpenTxtSettings = { viewModel.setShowSyncSheet(true) },
-            onClearHistoryAndCache = { viewModel.clearCache() }
+            onClearHistoryAndCache = { viewModel.clearCache() },
+            onOpenHiddenPrivacy = { viewModel.setShowHiddenPrivacyScreen(true) },
+            onExportSettingsBackup = { viewModel.requestExportSettingsBackup() },
+            onImportSettingsBackup = { viewModel.requestImportSettingsBackup() }
+        )
+    }
+
+    if (showHiddenPrivacyScreen) {
+        HiddenPrivacyScreen(
+            hideAllMode = hideAllMode,
+            onClose = { viewModel.setShowHiddenPrivacyScreen(false) },
+            onToggleHideAllMode = { viewModel.setHideAllMode(it) }
         )
     }
 
     if (showDownloadsScreen) {
         DownloadsScreen(
-            downloads = downloads,
+            downloads = effectiveDownloads,
             onClose = { viewModel.setShowDownloadsScreen(false) },
             onOpenLocalFile = { viewModel.requestOpenLocalFile() },
             onOpenRecord = { record -> viewModel.openDownloadRecord(record) },
@@ -1038,7 +1288,12 @@ fun BrowserScreen(
     localViewerTarget?.let { target ->
         LocalMediaViewerOverlay(
             target = target,
-            onClose = { viewModel.dismissLocalViewer() }
+            onClose = { viewModel.dismissLocalViewer() },
+            onOpenUrlInBrowser = { url ->
+                viewModel.dismissLocalViewer()
+                viewModel.closeVideoPlayerTab()
+                viewModel.openNewTab(url, makeActive = true)
+            }
         )
     }
 
@@ -1315,9 +1570,13 @@ private fun OperaBottomDock(
     activeDownloadsCount: Int,
     isVpnConnected: Boolean,
     showOverflowMenu: Boolean,
+    hideAllMode: Boolean = false,
+    hideVideoPlayer: Boolean,
+    videoPlayerActive: Boolean,
     onSelectTab: (String) -> Unit,
     onCloseTab: (String) -> Unit,
     onNewTab: () -> Unit,
+    onOpenVideoPlayer: () -> Unit,
     onOmniboxTextChange: (String) -> Unit,
     onOmniboxFocusChange: (Boolean) -> Unit,
     onOmniboxSubmit: () -> Unit,
@@ -1343,9 +1602,12 @@ private fun OperaBottomDock(
     onOpenExternal: () -> Unit,
     onClearCache: () -> Unit
 ) {
+    val visibleTabs = remember(tabs, hideAllMode) {
+        if (hideAllMode) tabs.filterNot { it.isHome } else tabs
+    }
     val listState = rememberLazyListState()
-    LaunchedEffect(activeTab.id, tabs.size) {
-        val idx = tabs.indexOfFirst { it.id == activeTab.id }
+    LaunchedEffect(activeTab.id, visibleTabs.size) {
+        val idx = visibleTabs.indexOfFirst { it.id == activeTab.id }
         if (idx >= 0) {
             runCatching { listState.animateScrollToItem(idx) }
         }
@@ -1375,8 +1637,8 @@ private fun OperaBottomDock(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.weight(1f)
                 ) {
-                    items(tabs, key = { it.id }) { tab ->
-                        val isActive = tab.id == activeTab.id
+                    items(visibleTabs, key = { it.id }) { tab ->
+                        val isActive = !videoPlayerActive && tab.id == activeTab.id
                         val tintInt = tabTints[tab.id] ?: android.graphics.Color.rgb(98, 114, 224)
                         MiniTabPill(
                             tab = tab,
@@ -1411,6 +1673,50 @@ private fun OperaBottomDock(
                                 tint = MaterialTheme.colorScheme.onSurface,
                                 modifier = Modifier.size(18.dp)
                             )
+                        }
+                    }
+                }
+
+                // Permanent Video Player pill to the RIGHT of "+" — matches Xopener home tab dimensions (41x33dp)
+                // and dark translucent interior with crisp red outer border and white play arrow.
+                if (!hideVideoPlayer) {
+                    val baseDark = MaterialTheme.colorScheme.surfaceContainerLowest
+                    val redTint = Color(0xFFEF4444)
+                    val cardBg = redTint.copy(alpha = if (videoPlayerActive) 0.34f else 0.17f).compositeOver(baseDark)
+                    val borderColor = if (videoPlayerActive) {
+                        redTint.copy(alpha = 0.85f)
+                    } else {
+                        redTint.copy(alpha = 0.55f)
+                    }
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Box(
+                        modifier = Modifier
+                            .width(41.dp)
+                            .height(36.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(9.dp),
+                            color = cardBg,
+                            border = BorderStroke(if (videoPlayerActive) 1.5.dp else 1.dp, borderColor),
+                            modifier = Modifier
+                                .width(41.dp)
+                                .height(33.dp)
+                                .clip(RoundedCornerShape(9.dp))
+                                .clickable { onOpenVideoPlayer() }
+                                .testTag("bottom_video_player_tab")
+                        ) {
+                            Box(
+                                modifier = Modifier.fillMaxSize(),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PlayArrow,
+                                    contentDescription = stringResource(R.string.cd_video_player_tab),
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -1551,7 +1857,7 @@ private fun OperaBottomDock(
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
-                            if (!activeTab.isHome && !activeTab.isNewTab) {
+                            if (!hideAllMode && !activeTab.isHome && !activeTab.isNewTab) {
                                 Box(
                                     modifier = Modifier
                                         .width(34.dp)
@@ -1644,7 +1950,7 @@ private fun OperaBottomDock(
                             tint = MaterialTheme.colorScheme.onSurface,
                             modifier = Modifier.size(21.dp)
                         )
-                        if (isVpnConnected) {
+                        if (isVpnConnected && !hideAllMode) {
                             Box(
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
@@ -1691,33 +1997,35 @@ private fun OperaBottomDock(
                             },
                             onClick = onOpenLocalFile
                         )
-                        DropdownMenuItem(
-                            text = {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Text(stringResource(R.string.menu_vpn))
-                                    if (isVpnConnected) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(8.dp)
-                                                .clip(CircleShape)
-                                                .background(Color(0xFF4ADE80))
-                                        )
+                        if (!hideAllMode) {
+                            DropdownMenuItem(
+                                text = {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Text(stringResource(R.string.menu_vpn))
+                                        if (isVpnConnected) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(8.dp)
+                                                    .clip(CircleShape)
+                                                    .background(Color(0xFF4ADE80))
+                                            )
+                                        }
                                     }
-                                }
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    Icons.Rounded.VpnKey,
-                                    contentDescription = null,
-                                    tint = if (isVpnConnected) Color(0xFF4ADE80)
-                                    else MaterialTheme.colorScheme.secondary
-                                )
-                            },
-                            onClick = onOpenVpn
-                        )
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Rounded.VpnKey,
+                                        contentDescription = null,
+                                        tint = if (isVpnConnected) Color(0xFF4ADE80)
+                                        else MaterialTheme.colorScheme.secondary
+                                    )
+                                },
+                                onClick = onOpenVpn
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.menu_history)) },
                             leadingIcon = {

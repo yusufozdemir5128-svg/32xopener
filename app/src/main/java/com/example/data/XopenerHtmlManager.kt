@@ -412,7 +412,7 @@ class XopenerHtmlManager(context: Context) {
           localStorage.setItem('linkMasterEncFile', '1');
         }
         callFn(FNS.processContent, plainText, true);
-        callFn(FNS.setFileName, name || (isExternal ? 'links.txt' : 'xopener_links.txt'));
+        callFn(FNS.setFileName, isExternal ? (name || 'links.txt') : '');
         callFn(FNS.markSynced, !!wasEnc);
         callFn(FNS.secSyncUI);
         callFn(FNS.refreshSyncDot);
@@ -567,6 +567,94 @@ class XopenerHtmlManager(context: Context) {
                     if (cursor.moveToFirst()) cursor.getString(0) else null
                 }
         }.getOrNull()
+    }
+
+    // ---------- BACKUP & RESTORE ----------
+    fun exportHtmlBackupJson(): JSONObject {
+        val m = _bridgeMapping.value
+        val mappingJson = JSONObject().apply {
+            put("editAreaId", m.editAreaId)
+            put("fileInputId", m.fileInputId)
+            put("syncBtnId", m.syncBtnId)
+            put("downloadBtnId", m.downloadBtnId)
+            put("exitBtnId", m.exitBtnId)
+            put("swEncId", m.swEncId)
+            put("syncPickId", m.syncPickId)
+            put("syncPickBtnId", m.syncPickBtnId)
+            put("nfNewBtnId", m.nfNewBtnId)
+            put("nfTextId", m.nfTextId)
+            put("nfNoteId", m.nfNoteId)
+            put("persistFn", m.persistFn)
+            put("startAppFn", m.startAppFn)
+            put("processContentFn", m.processContentFn)
+            put("updateEditAreaFn", m.updateEditAreaFn)
+            put("setFileNameFn", m.setFileNameFn)
+            put("markSyncedFn", m.markSyncedFn)
+            put("refreshSyncDotFn", m.refreshSyncDotFn)
+            put("secSyncUiFn", m.secSyncUiFn)
+            put("updateHideBtnFn", m.updateHideBtnFn)
+            put("showViewFn", m.showViewFn)
+        }
+        val isCustom = prefs.getBoolean(KEY_IS_CUSTOM, false) && customHtmlFile.exists()
+        return JSONObject().apply {
+            put("bridgeMapping", mappingJson)
+            put("isCustom", isCustom)
+            if (isCustom) {
+                val htmlContent = runCatching { customHtmlFile.readText(StandardCharsets.UTF_8) }.getOrDefault("")
+                if (htmlContent.isNotEmpty()) {
+                    put("customHtmlContent", htmlContent)
+                    put("customHtmlFileName", prefs.getString(KEY_FILE_NAME, "custom_xopener.html") ?: "custom_xopener.html")
+                    put("updatedAt", prefs.getLong(KEY_UPDATED_AT, System.currentTimeMillis()))
+                }
+            }
+        }
+    }
+
+    fun importHtmlBackupJson(root: JSONObject) {
+        root.optJSONObject("bridgeMapping")?.let { o ->
+            val d = HtmlBridgeMapping()
+            val mapped = HtmlBridgeMapping(
+                editAreaId = o.optString("editAreaId", d.editAreaId),
+                fileInputId = o.optString("fileInputId", d.fileInputId),
+                syncBtnId = o.optString("syncBtnId", d.syncBtnId),
+                downloadBtnId = o.optString("downloadBtnId", d.downloadBtnId),
+                exitBtnId = o.optString("exitBtnId", d.exitBtnId),
+                swEncId = o.optString("swEncId", d.swEncId),
+                syncPickId = o.optString("syncPickId", d.syncPickId),
+                syncPickBtnId = o.optString("syncPickBtnId", d.syncPickBtnId),
+                nfNewBtnId = o.optString("nfNewBtnId", d.nfNewBtnId),
+                nfTextId = o.optString("nfTextId", d.nfTextId),
+                nfNoteId = o.optString("nfNoteId", d.nfNoteId),
+                persistFn = o.optString("persistFn", d.persistFn),
+                startAppFn = o.optString("startAppFn", d.startAppFn),
+                processContentFn = o.optString("processContentFn", d.processContentFn),
+                updateEditAreaFn = o.optString("updateEditAreaFn", d.updateEditAreaFn),
+                setFileNameFn = o.optString("setFileNameFn", d.setFileNameFn),
+                markSyncedFn = o.optString("markSyncedFn", d.markSyncedFn),
+                refreshSyncDotFn = o.optString("refreshSyncDotFn", d.refreshSyncDotFn),
+                secSyncUiFn = o.optString("secSyncUiFn", d.secSyncUiFn),
+                updateHideBtnFn = o.optString("updateHideBtnFn", d.updateHideBtnFn),
+                showViewFn = o.optString("showViewFn", d.showViewFn)
+            )
+            saveBridgeMapping(mapped)
+        }
+
+        val isCustom = root.optBoolean("isCustom", false)
+        val htmlContent = root.optString("customHtmlContent", "")
+        if (isCustom && htmlContent.isNotBlank()) {
+            val fileName = root.optString("customHtmlFileName", "custom_xopener.html")
+                .ifBlank { "custom_xopener.html" }
+            val updatedAt = root.optLong("updatedAt", System.currentTimeMillis())
+            customHtmlFile.writeText(htmlContent, StandardCharsets.UTF_8)
+            prefs.edit()
+                .putBoolean(KEY_IS_CUSTOM, true)
+                .putString(KEY_FILE_NAME, fileName)
+                .putLong(KEY_UPDATED_AT, updatedAt)
+                .apply()
+            _htmlInfo.value = loadInfo(_bridgeMapping.value)
+        } else if (root.has("isCustom") && !isCustom) {
+            resetToDefault()
+        }
     }
 
     companion object {
