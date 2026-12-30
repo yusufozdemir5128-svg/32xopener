@@ -93,7 +93,8 @@ data class BrowserTab(
     val pageBlockedCount: Int = 0,
     val parentTabId: String? = null,
     val openedByWebPage: Boolean = false,
-    val isAudioPlaying: Boolean = false
+    val isAudioPlaying: Boolean = false,
+    val isSleeping: Boolean = false
 )
 
 data class HistoryEntry(
@@ -122,7 +123,8 @@ data class BrowserPreferences(
 data class WebContextMenuState(
     val linkUrl: String? = null,
     val linkText: String? = null,
-    val imageUrl: String? = null
+    val imageUrl: String? = null,
+    val videoUrl: String? = null
 )
 
 data class PresetFilterList(

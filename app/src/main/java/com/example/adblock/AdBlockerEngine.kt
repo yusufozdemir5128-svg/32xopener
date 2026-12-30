@@ -67,8 +67,8 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
             return false
         }
 
-        // Check exact host and all parent domains
-        if (isDomainBlocked(host)) {
+        // Check exact host and all parent domains (host is already lowercased)
+        if (isDomainBlockedNormalized(host)) {
             recordBlock(tabId, host)
             return true
         }
@@ -113,19 +113,30 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
         return false
     }
 
-    fun createEmptyBlockedResponse(): WebResourceResponse {
+    fun createEmptyBlockedResponse(requestUri: Uri? = null): WebResourceResponse {
+        val path = requestUri?.path?.lowercase(Locale.ROOT).orEmpty()
+        val mime = when {
+            path.endsWith(".js") || path.endsWith(".mjs") -> "text/javascript"
+            path.endsWith(".css") -> "text/css"
+            path.endsWith(".json") -> "application/json"
+            else -> "text/plain"
+        }
         return WebResourceResponse(
-            "text/plain",
+            mime,
             "UTF-8",
-            204,
-            "No Content",
+            200,
+            "OK",
             mapOf("Cache-Control" to "no-store"),
             ByteArrayInputStream(ByteArray(0))
         )
     }
 
     fun isDomainBlocked(rawHost: String): Boolean {
-        var host = rawHost.lowercase(Locale.ROOT).trimEnd('.')
+        return isDomainBlockedNormalized(rawHost.lowercase(Locale.ROOT))
+    }
+
+    private fun isDomainBlockedNormalized(lowerHost: String): Boolean {
+        var host = lowerHost.trimEnd('.')
         val custom = customBlockedDomains
         while (host.isNotEmpty()) {
             if (BLOCKED_DOMAINS.contains(host) || custom.contains(host)) return true
@@ -256,28 +267,123 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
             })();
         """.trimIndent()
 
-        // Lightweight media observer + background-playback Page Visibility guard
+        // Lightweight per-frame media observer + background-playback Page Visibility guard.
+        // Safe for injection via DOCUMENT_START_SCRIPT into main frames AND cross-origin iframes.
         val AUDIO_MONITOR_JS: String = """
             (function(){
-              if(window.__xopAudioMonitorDone || !window.XopenerAudio) return;
+              if(window.__xopAudioMonitorDone){
+                if(typeof window.__xopCheckAudio === 'function') window.__xopCheckAudio();
+                return;
+              }
+              if(!window.XopenerAudio) return;
               window.__xopAudioMonitorDone = true;
+              var frameId = Math.random().toString(36).slice(2) + '_' + Date.now();
               var lastState = null;
               var lastPlayingAt = 0;
-              function hasActiveMedia(){
+              var trackedMedia = new Set();
+              var trackedShadows = new Set();
+              var trackedAudioCtx = new Set();
+
+              function isElPlaying(el){
+                return el && !el.paused && !el.ended && !el.muted && el.volume > 0 && el.readyState >= 1;
+              }
+
+              function scanRoot(root, depth){
+                if (!root || depth > 3) return false;
                 try {
-                  var nodes = document.querySelectorAll('audio,video');
+                  var nodes = root.querySelectorAll('audio,video');
                   for (var i = 0; i < nodes.length; i++) {
                     var el = nodes[i];
-                    if (!el.paused && !el.ended && !el.muted && el.volume > 0 && el.readyState >= 1) {
+                    if (isElPlaying(el)) {
+                      trackedMedia.add(el);
                       return true;
+                    }
+                  }
+                  if (depth < 2) {
+                    var frames = root.querySelectorAll('iframe');
+                    for (var j = 0; j < frames.length; j++) {
+                      try {
+                        var fdoc = frames[j].contentDocument;
+                        if (fdoc && scanRoot(fdoc, depth + 1)) return true;
+                      } catch(e){}
                     }
                   }
                 } catch(e){}
                 return false;
               }
+
+              function hasActiveMedia(){
+                try {
+                  var found = false;
+                  trackedMedia.forEach(function(el){
+                    if (isElPlaying(el)) {
+                      found = true;
+                    } else if (el.ended || el.paused) {
+                      trackedMedia.delete(el);
+                    }
+                  });
+                  if (found) return true;
+                  if (scanRoot(document, 0)) return true;
+                  trackedShadows.forEach(function(sr){
+                    if (!found && scanRoot(sr, 1)) found = true;
+                  });
+                  if (found) return true;
+                  trackedAudioCtx.forEach(function(ctx){
+                    try {
+                      if (ctx && ctx.state === 'running') found = true;
+                    } catch(e){}
+                  });
+                  return found;
+                } catch(e){}
+                return false;
+              }
+
               function shouldKeepVisible(){
                 return hasActiveMedia() || (Date.now() - lastPlayingAt < 4000);
               }
+
+              try {
+                var origPlay = HTMLMediaElement.prototype.play;
+                if (origPlay) {
+                  HTMLMediaElement.prototype.play = function(){
+                    try { trackedMedia.add(this); } catch(e){}
+                    var res = origPlay.apply(this, arguments);
+                    if (res && typeof res.then === 'function') {
+                      res.then(function(){ checkAudio(); }).catch(function(){});
+                    } else {
+                      setTimeout(checkAudio, 80);
+                    }
+                    return res;
+                  };
+                }
+              } catch(e){}
+
+              try {
+                var origAttachShadow = Element.prototype.attachShadow;
+                if (origAttachShadow) {
+                  Element.prototype.attachShadow = function(){
+                    var sr = origAttachShadow.apply(this, arguments);
+                    try { if (sr) trackedShadows.add(sr); } catch(e){}
+                    return sr;
+                  };
+                }
+              } catch(e){}
+
+              try {
+                var OrigAC = window.AudioContext || window.webkitAudioContext;
+                if (OrigAC && !OrigAC.__xopWrapped) {
+                  var WrappedAC = function(options){
+                    var inst = arguments.length ? new OrigAC(options) : new OrigAC();
+                    try { trackedAudioCtx.add(inst); } catch(e){}
+                    return inst;
+                  };
+                  WrappedAC.prototype = OrigAC.prototype;
+                  WrappedAC.__xopWrapped = true;
+                  if (window.AudioContext) window.AudioContext = WrappedAC;
+                  if (window.webkitAudioContext) window.webkitAudioContext = WrappedAC;
+                }
+              } catch(e){}
+
               try {
                 var origHiddenDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden') ||
                   Object.getOwnPropertyDescriptor(document, 'hidden');
@@ -314,6 +420,7 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                   }, true);
                 });
               } catch(e){}
+
               function checkAudio(){
                 try {
                   var playing = hasActiveMedia();
@@ -322,15 +429,337 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                   }
                   if (playing !== lastState) {
                     lastState = playing;
-                    window.XopenerAudio.setPlaying(playing);
+                    if (typeof window.XopenerAudio.setFramePlaying === 'function') {
+                      window.XopenerAudio.setFramePlaying(frameId, playing);
+                    } else {
+                      window.XopenerAudio.setPlaying(playing);
+                    }
                   }
                 } catch(e){}
               }
-              ['play','playing','pause','ended','emptied','volumechange','abort'].forEach(function(evt){
+
+              window.__xopCheckAudio = checkAudio;
+              ['play','playing','pause','ended','emptied','volumechange','loadeddata','canplay','abort'].forEach(function(evt){
                 document.addEventListener(evt, checkAudio, true);
               });
-              setInterval(checkAudio, 1200);
+              setInterval(function(){
+                if (trackedMedia.size > 0 || trackedAudioCtx.size > 0 || !document.hidden) {
+                  checkAudio();
+                }
+              }, 2000);
               checkAudio();
+            })();
+        """.trimIndent()
+
+        // Bridges hardware mouse clicks to touch-only web UI handlers (elements listening to touchstart/touchend without click/mouse/pointer)
+        val MOUSE_COMPAT_JS: String = """
+            (function(){
+              if (window.__xopMouseCompat) return;
+              window.__xopMouseCompat = true;
+
+              var touchEls = new WeakSet();
+              var clickPointerEls = new WeakSet();
+              var downX = 0, downY = 0, downTarget = null, sawRealTouch = false, isSynthesizing = false;
+              var touchEvents = { touchstart: 1, touchend: 1, touchcancel: 1 };
+              var clickMousePointerEvents = { click: 1, mousedown: 1, mouseup: 1, pointerdown: 1, pointerup: 1 };
+
+              try {
+                var origAdd = EventTarget.prototype.addEventListener;
+                if (origAdd) {
+                  EventTarget.prototype.addEventListener = function(type, listener, options) {
+                    try {
+                      if (listener && typeof type === 'string' && this instanceof Element) {
+                        var lower = type.toLowerCase();
+                        if (touchEvents[lower]) {
+                          touchEls.add(this);
+                        } else if (clickMousePointerEvents[lower]) {
+                          clickPointerEls.add(this);
+                        }
+                      }
+                    } catch(e){}
+                    return origAdd.apply(this, arguments);
+                  };
+                }
+              } catch(e){}
+
+              function isTouchOnlyNode(el) {
+                if (!el || !(el instanceof Element)) return false;
+                var hasTouch = touchEls.has(el) ||
+                  typeof el.ontouchstart === 'function' ||
+                  typeof el.ontouchend === 'function';
+                if (!hasTouch) return false;
+                var hasClickOrPointer = clickPointerEls.has(el) ||
+                  typeof el.onclick === 'function' ||
+                  typeof el.onmousedown === 'function' ||
+                  typeof el.onmouseup === 'function' ||
+                  typeof el.onpointerdown === 'function' ||
+                  typeof el.onpointerup === 'function';
+                return !hasClickOrPointer;
+              }
+
+              function findTouchOnlyTarget(node) {
+                var cur = node;
+                var depth = 0;
+                while (cur && depth < 6 && cur !== document.body && cur !== document.documentElement) {
+                  if (isTouchOnlyNode(cur)) return cur;
+                  cur = cur.parentElement;
+                  depth++;
+                }
+                return null;
+              }
+
+              function dispatchSyntheticTouch(target, type, mouseEvt) {
+                try {
+                  var touch;
+                  if (typeof Touch === 'function' && typeof TouchEvent === 'function') {
+                    touch = new Touch({
+                      identifier: Date.now() & 0x7fffffff,
+                      target: target,
+                      clientX: mouseEvt.clientX,
+                      clientY: mouseEvt.clientY,
+                      pageX: mouseEvt.pageX,
+                      pageY: mouseEvt.pageY,
+                      screenX: mouseEvt.screenX,
+                      screenY: mouseEvt.screenY,
+                      radiusX: 1,
+                      radiusY: 1,
+                      rotationAngle: 0,
+                      force: type === 'touchstart' ? 1 : 0
+                    });
+                    var list = type === 'touchend' ? [] : [touch];
+                    var te = new TouchEvent(type, {
+                      bubbles: true,
+                      cancelable: true,
+                      composed: true,
+                      touches: list,
+                      targetTouches: list,
+                      changedTouches: [touch]
+                    });
+                    target.dispatchEvent(te);
+                  } else {
+                    var ev = document.createEvent('Event');
+                    ev.initEvent(type, true, true);
+                    var pt = {
+                      identifier: 1,
+                      target: target,
+                      clientX: mouseEvt.clientX,
+                      clientY: mouseEvt.clientY,
+                      pageX: mouseEvt.pageX,
+                      pageY: mouseEvt.pageY,
+                      screenX: mouseEvt.screenX,
+                      screenY: mouseEvt.screenY
+                    };
+                    ev.touches = type === 'touchend' ? [] : [pt];
+                    ev.targetTouches = type === 'touchend' ? [] : [pt];
+                    ev.changedTouches = [pt];
+                    target.dispatchEvent(ev);
+                  }
+                } catch(e){}
+              }
+
+              document.addEventListener('touchstart', function() {
+                if (!isSynthesizing) sawRealTouch = true;
+              }, true);
+
+              document.addEventListener('mousedown', function(e) {
+                if (!e.isTrusted || e.button !== 0) return;
+                sawRealTouch = false;
+                downX = e.clientX;
+                downY = e.clientY;
+                downTarget = e.target;
+              }, true);
+
+              document.addEventListener('mouseup', function(e) {
+                if (!e.isTrusted || e.button !== 0 || sawRealTouch) return;
+                var dx = Math.abs(e.clientX - downX);
+                var dy = Math.abs(e.clientY - downY);
+                if (dx > 12 || dy > 12) return;
+                var target = e.target || downTarget;
+                var touchTarget = findTouchOnlyTarget(target);
+                if (!touchTarget) return;
+
+                var clickPrevented = false;
+                var onClickCheck = function(ce) {
+                  if (ce && ce.defaultPrevented) clickPrevented = true;
+                };
+                document.addEventListener('click', onClickCheck, true);
+                var snapshot = {
+                  clientX: e.clientX, clientY: e.clientY,
+                  pageX: e.pageX, pageY: e.pageY,
+                  screenX: e.screenX, screenY: e.screenY
+                };
+                setTimeout(function() {
+                  document.removeEventListener('click', onClickCheck, true);
+                  if (clickPrevented || sawRealTouch) return;
+                  isSynthesizing = true;
+                  try {
+                    dispatchSyntheticTouch(touchTarget, 'touchstart', snapshot);
+                    dispatchSyntheticTouch(touchTarget, 'touchend', snapshot);
+                  } finally {
+                    isSynthesizing = false;
+                  }
+                }, 0);
+              }, true);
+            })();
+        """.trimIndent()
+
+        // Cross-frame fullscreen & landscape orientation bridge (supports cross-origin video iframes,
+        // screen.orientation.lock(), webkitEnterFullscreen(), and automatic video aspect-ratio detection)
+        val FULLSCREEN_ORIENTATION_JS: String = """
+            (function(){
+              if (window.__xopFullscreenBridge) return;
+              window.__xopFullscreenBridge = true;
+
+              var watchedVideo = null;
+
+              function sendHint(mode, active) {
+                try {
+                  if (window.XopenerFullscreen && typeof window.XopenerFullscreen.setOrientation === 'function') {
+                    window.XopenerFullscreen.setOrientation(String(mode || 'auto'), !!active);
+                  }
+                } catch(e){}
+              }
+
+              function normalizeLockMode(raw) {
+                var s = String(raw || '').toLowerCase();
+                if (s.indexOf('landscape') !== -1) return 'landscape';
+                if (s.indexOf('portrait') !== -1) return 'portrait';
+                return 'auto';
+              }
+
+              function pickBestVideo(root) {
+                var scope = root || document;
+                if (scope.tagName === 'VIDEO') return scope;
+                var videos = [];
+                try {
+                  if (scope.querySelectorAll) {
+                    videos = scope.querySelectorAll('video');
+                  }
+                } catch(e){}
+                if (!videos || videos.length === 0) {
+                  try { videos = document.querySelectorAll('video'); } catch(e){}
+                }
+                if (!videos || videos.length === 0) return null;
+                var best = null;
+                var bestScore = -1;
+                for (var i = 0; i < videos.length; i++) {
+                  var v = videos[i];
+                  var w = v.videoWidth || 0;
+                  var h = v.videoHeight || 0;
+                  var score = (v.paused ? 0 : 10000000) + (w * h);
+                  if (score > bestScore) {
+                    bestScore = score;
+                    best = v;
+                  }
+                }
+                return best;
+              }
+
+              function videoOrientation(v) {
+                if (!v) return 'auto';
+                var w = v.videoWidth || 0;
+                var h = v.videoHeight || 0;
+                if (w <= 0 || h <= 0) return 'auto';
+                if (w >= h * 1.05) return 'landscape';
+                if (h > w * 1.05) return 'portrait';
+                return 'auto';
+              }
+
+              function onVideoMetrics() {
+                var fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+                if (!fsEl || !watchedVideo) return;
+                var mode = videoOrientation(watchedVideo);
+                if (mode !== 'auto') sendHint(mode, true);
+              }
+
+              function clearWatchedVideo() {
+                if (watchedVideo) {
+                  try {
+                    watchedVideo.removeEventListener('loadedmetadata', onVideoMetrics);
+                    watchedVideo.removeEventListener('resize', onVideoMetrics);
+                  } catch(e){}
+                  watchedVideo = null;
+                }
+              }
+
+              function probeVideoOrientation(fromFullscreen) {
+                var fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+                var v = pickBestVideo(fsEl || document);
+                if (v && v !== watchedVideo) {
+                  clearWatchedVideo();
+                  watchedVideo = v;
+                  try {
+                    v.addEventListener('loadedmetadata', onVideoMetrics);
+                    v.addEventListener('resize', onVideoMetrics);
+                  } catch(e){}
+                }
+                var mode = videoOrientation(v);
+                if (fromFullscreen || fsEl) {
+                  sendHint(mode, true);
+                } else if (mode !== 'auto') {
+                  sendHint(mode, false);
+                }
+                return mode;
+              }
+
+              window.__xopProbeVideoOrientation = function() {
+                return probeVideoOrientation(true);
+              };
+
+              function onFullscreenChange() {
+                var fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+                if (fsEl) {
+                  probeVideoOrientation(true);
+                } else {
+                  clearWatchedVideo();
+                  sendHint('auto', false);
+                }
+              }
+
+              document.addEventListener('fullscreenchange', onFullscreenChange, true);
+              document.addEventListener('webkitfullscreenchange', onFullscreenChange, true);
+
+              // Support screen.orientation.lock() / unlock() instead of rejecting with NotSupportedError
+              try {
+                if (window.screen && window.screen.orientation) {
+                  var ori = window.screen.orientation;
+                  ori.lock = function(mode) {
+                    var norm = normalizeLockMode(mode);
+                    sendHint(norm, norm !== 'auto');
+                    return Promise.resolve();
+                  };
+                  ori.unlock = function() {
+                    sendHint('auto', false);
+                  };
+                }
+              } catch(e){}
+
+              // Support legacy iOS/mobile players calling video.webkitEnterFullscreen()
+              try {
+                var vp = window.HTMLVideoElement && window.HTMLVideoElement.prototype;
+                if (vp && !vp.__xopFsWrapped) {
+                  vp.__xopFsWrapped = true;
+                  var origEnter = vp.webkitEnterFullscreen;
+                  vp.webkitEnterFullscreen = function() {
+                    try {
+                      var mode = videoOrientation(this);
+                      sendHint(mode, true);
+                      if (typeof this.requestFullscreen === 'function') {
+                        var p = this.requestFullscreen();
+                        if (p && typeof p.catch === 'function') p.catch(function(){});
+                        return;
+                      }
+                      if (typeof this.webkitRequestFullscreen === 'function') {
+                        this.webkitRequestFullscreen();
+                        return;
+                      }
+                    } catch(e){}
+                    if (typeof origEnter === 'function') {
+                      return origEnter.apply(this, arguments);
+                    }
+                  };
+                }
+              } catch(e){}
             })();
         """.trimIndent()
 

@@ -1,7 +1,11 @@
 package com.example
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.hardware.display.DisplayManager
+import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
 import android.view.Display
 import android.view.WindowManager
@@ -13,6 +17,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.ui.browser.BrowserScreen
 import com.example.ui.browser.BrowserViewModel
@@ -56,6 +61,36 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val openLocalFileLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.openLocalFileUri(uri, contentResolver.getType(uri))
+        }
+    }
+
+    private val importVpnConfigLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.importWireGuardConfig(uri)
+        }
+    }
+
+    private val vpnConsentLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            viewModel.connectVpnConfirmed()
+        } else {
+            viewModel.onVpnPermissionDenied()
+        }
+    }
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED)
@@ -65,7 +100,9 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
 
-        handleViewIntent(intent)
+        if (savedInstanceState == null) {
+            handleIncomingIntent(intent)
+        }
 
         setContent {
             val darkMode by viewModel.darkMode.collectAsStateWithLifecycle()
@@ -106,6 +143,32 @@ class MainActivity : ComponentActivity() {
                     },
                     onSaveCopyRequest = { suggestedName ->
                         saveCopyLauncher.launch(suggestedName)
+                    },
+                    onOpenLocalFile = {
+                        openLocalFileLauncher.launch(
+                            arrayOf("video/*", "image/*", "text/html", "application/xhtml+xml")
+                        )
+                    },
+                    onImportVpnConfig = {
+                        importVpnConfigLauncher.launch(arrayOf("*/*"))
+                    },
+                    onRequestVpnPermission = {
+                        val prepareIntent = VpnService.prepare(this)
+                        if (prepareIntent != null) {
+                            vpnConsentLauncher.launch(prepareIntent)
+                        } else {
+                            viewModel.connectVpnConfirmed()
+                        }
+                    },
+                    onRequestNotificationPermission = {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            ContextCompat.checkSelfPermission(
+                                this,
+                                Manifest.permission.POST_NOTIFICATIONS
+                            ) != PackageManager.PERMISSION_GRANTED
+                        ) {
+                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
                     }
                 )
             }
@@ -119,7 +182,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handleViewIntent(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
     }
 
     private fun requestHighRefreshRate() {
@@ -152,12 +216,41 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun handleViewIntent(intent: Intent?) {
-        val data = intent?.dataString ?: return
-        if (intent.action == Intent.ACTION_VIEW &&
-            (data.startsWith("http://") || data.startsWith("https://"))
-        ) {
-            viewModel.openNewTab(data, makeActive = true)
+    private fun handleIncomingIntent(intent: Intent?) {
+        val action = intent?.action ?: return
+        when (action) {
+            Intent.ACTION_VIEW -> {
+                val uri = intent.data ?: return
+                val data = uri.toString().trim()
+                if (uri.scheme.equals("content", ignoreCase = true)) {
+                    viewModel.openLocalFileUri(uri, intent.type ?: contentResolver.getType(uri))
+                } else if (data.startsWith("http://", ignoreCase = true) ||
+                    data.startsWith("https://", ignoreCase = true)
+                ) {
+                    viewModel.openNewTab(viewModel.upgradeToHttpsIfEnabled(data), makeActive = true)
+                }
+            }
+            Intent.ACTION_SEND -> {
+                val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+                    ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
+                    ?: return
+                val trimmed = sharedText.trim()
+                if (trimmed.isEmpty()) return
+
+                val urlMatch = SHARED_URL_REGEX.find(trimmed)?.value
+                    ?.trimEnd('.', ',', ';', ':', '!', '?', ')', ']', '>')
+                val targetUrl = when {
+                    urlMatch != null -> viewModel.upgradeToHttpsIfEnabled(urlMatch)
+                    trimmed.startsWith("www.", ignoreCase = true) && !trimmed.contains(' ') -> "https://$trimmed"
+                    else -> "https://www.google.com/search?q=" +
+                        java.net.URLEncoder.encode(trimmed, java.nio.charset.StandardCharsets.UTF_8.name())
+                }
+                viewModel.openNewTab(targetUrl, makeActive = true)
+            }
         }
+    }
+
+    companion object {
+        private val SHARED_URL_REGEX = Regex("https?://[^\\s<>\"'()]+", RegexOption.IGNORE_CASE)
     }
 }

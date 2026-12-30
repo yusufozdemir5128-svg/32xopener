@@ -45,6 +45,9 @@ class XopenerRepository(context: Context) {
     private val _rememberSession = MutableStateFlow(prefs.getBoolean(KEY_REMEMBER_SESSION, true))
     val rememberSession: StateFlow<Boolean> = _rememberSession.asStateFlow()
 
+    private val _pauseHistory = MutableStateFlow(prefs.getBoolean(KEY_PAUSE_HISTORY, false))
+    val pauseHistory: StateFlow<Boolean> = _pauseHistory.asStateFlow()
+
     private val _autoUpdateProviders = MutableStateFlow(prefs.getBoolean(KEY_AUTO_UPDATE_PROVIDERS, true))
     val autoUpdateProviders: StateFlow<Boolean> = _autoUpdateProviders.asStateFlow()
 
@@ -104,9 +107,26 @@ class XopenerRepository(context: Context) {
         }
     }
 
+    fun setPauseHistory(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_PAUSE_HISTORY, enabled).apply()
+        _pauseHistory.value = enabled
+    }
+
     fun setAutoUpdateProviders(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_AUTO_UPDATE_PROVIDERS, enabled).apply()
         _autoUpdateProviders.value = enabled
+    }
+
+    fun getLastBookmarkCatalogId(): String? {
+        return prefs.getString(KEY_LAST_BOOKMARK_CATALOG_ID, null)?.takeIf { it.isNotBlank() }
+    }
+
+    fun setLastBookmarkCatalogId(catalogId: String?) {
+        val clean = catalogId?.trim()
+        prefs.edit().apply {
+            if (clean.isNullOrEmpty()) remove(KEY_LAST_BOOKMARK_CATALOG_ID)
+            else putString(KEY_LAST_BOOKMARK_CATALOG_ID, clean)
+        }.apply()
     }
 
     // ---------- SESSION PERSISTENCE ----------
@@ -354,6 +374,7 @@ class XopenerRepository(context: Context) {
 
     // ---------- BROWSING HISTORY ----------
     fun recordHistoryVisit(rawUrl: String, rawTitle: String?) {
+        if (_pauseHistory.value) return
         val url = rawUrl.trim()
         if (url.isEmpty()) return
         val lower = url.lowercase()
@@ -833,6 +854,7 @@ class XopenerRepository(context: Context) {
         private const val KEY_ALWAYS_HTTPS = "always_https_enabled"
         private const val KEY_BYPASS_COPY = "bypass_copy_restrictions"
         private const val KEY_REMEMBER_SESSION = "remember_session_enabled"
+        private const val KEY_PAUSE_HISTORY = "pause_history_enabled"
         private const val KEY_AUTO_UPDATE_PROVIDERS = "auto_update_providers"
         private const val KEY_SAVED_SESSION_JSON = "saved_session_json"
         private const val KEY_ADBLOCK_ENABLED = "adblock_enabled"
@@ -842,6 +864,7 @@ class XopenerRepository(context: Context) {
         private const val KEY_ADBLOCK_PROVIDERS = "adblock_providers_json"
         private const val KEY_TOTAL_BLOCKED = "adblock_total_blocked"
         private const val KEY_HISTORY_JSON = "browsing_history_json"
+        private const val KEY_LAST_BOOKMARK_CATALOG_ID = "last_bookmark_catalog_id"
         private const val MAX_HISTORY_ITEMS = 200
 
         val PRESET_FILTER_LISTS = listOf(

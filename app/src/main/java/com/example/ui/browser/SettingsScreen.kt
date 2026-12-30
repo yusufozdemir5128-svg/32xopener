@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.PauseCircle
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Shield
@@ -75,6 +76,7 @@ fun SettingsScreen(
     alwaysHttps: Boolean,
     bypassCopyRestrictions: Boolean,
     rememberSession: Boolean,
+    pauseHistory: Boolean,
     autoUpdateProviders: Boolean,
     adBlockSettings: AdBlockSettings,
     builtInDomainCount: Int,
@@ -88,6 +90,7 @@ fun SettingsScreen(
     onToggleAlwaysHttps: (Boolean) -> Unit,
     onToggleBypassCopy: (Boolean) -> Unit,
     onToggleRememberSession: (Boolean) -> Unit,
+    onTogglePauseHistory: (Boolean) -> Unit,
     onToggleAutoUpdateProviders: (Boolean) -> Unit,
     onToggleAdBlock: (Boolean) -> Unit,
     onToggleCosmetic: (Boolean) -> Unit,
@@ -185,6 +188,15 @@ fun SettingsScreen(
                     checked = rememberSession,
                     testTag = "settings_remember_session_switch",
                     onCheckedChange = onToggleRememberSession
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                SettingsToggleRow(
+                    icon = Icons.Rounded.PauseCircle,
+                    title = stringResource(R.string.settings_pause_history),
+                    subtitle = stringResource(R.string.settings_pause_history_desc),
+                    checked = pauseHistory,
+                    testTag = "settings_pause_history_switch",
+                    onCheckedChange = onTogglePauseHistory
                 )
             }
 

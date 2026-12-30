@@ -25,6 +25,18 @@ import com.example.data.XopenerHtmlManager
 import com.example.data.XopenerLink
 import com.example.data.XopenerRepository
 import com.example.data.XopenerTxtCodec
+import com.example.downloads.DetectedMedia
+import com.example.downloads.DownloadBackend
+import com.example.downloads.DownloadRecord
+import com.example.downloads.LocalViewerTarget
+import com.example.downloads.MediaStreamDetector
+import com.example.downloads.MediaStreamType
+import com.example.downloads.XopenerDownloadManager
+import com.example.vpn.WireGuardUiState
+import com.example.vpn.WireGuardVpnManager
+import android.content.Intent
+import android.provider.OpenableColumns
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -33,10 +45,15 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.File
+import java.io.InputStream
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 
 sealed interface BrowserUiEvent {
@@ -47,7 +64,7 @@ sealed interface BrowserUiEvent {
     data object RequestOpenHtmlPicker : BrowserUiEvent
     data class RequestSaveCopy(val plainText: String, val encrypted: Boolean, val suggestedName: String) : BrowserUiEvent
     data class NavigateTab(val tabId: String, val url: String) : BrowserUiEvent
-    data class ReloadTab(val tabId: String) : BrowserUiEvent
+    data class ReloadTab(val tabId: String, val fallbackUrl: String? = null) : BrowserUiEvent
     data class StopTab(val tabId: String) : BrowserUiEvent
     data class GoBackTab(val tabId: String) : BrowserUiEvent
     data class GoForwardTab(val tabId: String) : BrowserUiEvent
@@ -55,6 +72,11 @@ sealed interface BrowserUiEvent {
     data class PushDataToXopener(val jsCall: String) : BrowserUiEvent
     data object ClearWebCache : BrowserUiEvent
     data object FocusOmnibox : BrowserUiEvent
+    data class ShowDownloadStarted(val title: String) : BrowserUiEvent
+    data object RequestOpenLocalFile : BrowserUiEvent
+    data object RequestImportVpnConfig : BrowserUiEvent
+    data object RequestNotificationPermission : BrowserUiEvent
+    data object RequestVpnConnectPermission : BrowserUiEvent
 }
 
 private data class ClosedTabRecord(
@@ -75,6 +97,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     val repository = XopenerRepository(application)
     val htmlManager = XopenerHtmlManager(application)
     val adBlocker = AdBlockerEngine(repository.getTotalBlockedPersisted())
+    val downloadManager = XopenerDownloadManager(application)
+    val vpnManager = WireGuardVpnManager(application)
+    private val localHtmlDir = File(application.cacheDir, "opened_html").apply { mkdirs() }
+    private val localHtmlFiles = ConcurrentHashMap<String, File>()
 
     private val homeTab = BrowserTab(
         id = HOME_TAB_ID,
@@ -107,6 +133,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     val alwaysHttps: StateFlow<Boolean> = repository.alwaysHttps
     val bypassCopyRestrictions: StateFlow<Boolean> = repository.bypassCopyRestrictions
     val rememberSession: StateFlow<Boolean> = repository.rememberSession
+    val pauseHistory: StateFlow<Boolean> = repository.pauseHistory
     val autoUpdateProviders: StateFlow<Boolean> = repository.autoUpdateProviders
     val adBlockSettings: StateFlow<AdBlockSettings> = repository.adBlockSettings
     val adBlockProviders: StateFlow<List<AdBlockProvider>> = repository.adBlockProviders
@@ -146,6 +173,24 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val _showSettingsScreen = MutableStateFlow(false)
     val showSettingsScreen: StateFlow<Boolean> = _showSettingsScreen.asStateFlow()
 
+    val downloads: StateFlow<List<DownloadRecord>> = downloadManager.downloads
+    val vpnState: StateFlow<WireGuardUiState> = vpnManager.uiState
+
+    private val _detectedMediaByTab = MutableStateFlow<Map<String, List<DetectedMedia>>>(emptyMap())
+    val detectedMediaByTab: StateFlow<Map<String, List<DetectedMedia>>> = _detectedMediaByTab.asStateFlow()
+
+    private val _showDownloadsScreen = MutableStateFlow(false)
+    val showDownloadsScreen: StateFlow<Boolean> = _showDownloadsScreen.asStateFlow()
+
+    private val _showDetectedMediaSheet = MutableStateFlow(false)
+    val showDetectedMediaSheet: StateFlow<Boolean> = _showDetectedMediaSheet.asStateFlow()
+
+    private val _showVpnSheet = MutableStateFlow(false)
+    val showVpnSheet: StateFlow<Boolean> = _showVpnSheet.asStateFlow()
+
+    private val _localViewerTarget = MutableStateFlow<LocalViewerTarget?>(null)
+    val localViewerTarget: StateFlow<LocalViewerTarget?> = _localViewerTarget.asStateFlow()
+
     // Tracks previously active tabs so pressing Back returns to the prior site without closing the current tab
     private val tabHistoryStack = ArrayDeque<String>()
 
@@ -168,6 +213,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private var pendingXopenerPush = false
     private var pendingForcePushEmpty = false
 
+    private val tabPlayingFrames = HashMap<String, HashSet<String>>()
+
     init {
         adBlocker.settings = repository.adBlockSettings.value
         adBlocker.customBlockedDomains = repository.loadMergedCustomBlockedDomains()
@@ -186,7 +233,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (saved.tabs.isEmpty()) return
         val restoredNonHome = saved.tabs
             .filterNot { it.id == HOME_TAB_ID || it.isHome }
-            .map { it.copy(isLoading = false, progress = 100, pageBlockedCount = 0) }
+            .map { it.copy(isLoading = false, progress = 100, pageBlockedCount = 0, isAudioPlaying = false) }
         val restoredTabs = listOf(homeTab) + restoredNonHome
         _tabs.value = restoredTabs
         restoredNonHome.forEach { tab ->
@@ -406,6 +453,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         pushClosedBatch(listOf(ClosedTabRecord(tab = tab.copy(isAudioPlaying = false), index = idx, tintColor = tint)))
 
         adBlocker.removeTab(tabId)
+        tabPlayingFrames.remove(tabId)
+        _detectedMediaByTab.update { it - tabId }
         tabHistoryStack.remove(tabId)
         _tabFavicons.update { it - tabId }
         _tabTints.update { it - tabId }
@@ -417,11 +466,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             flushPendingXopenerPushIfHome(nextActive)
         }
         persistSession()
-        _events.tryEmit(
-            BrowserUiEvent.ShowUndoCloseTab(
-                getApplication<Application>().getString(R.string.tab_closed_undo_msg, tab.title)
-            )
-        )
     }
 
     private fun pickNextTabAfterClose(
@@ -474,11 +518,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _tabTints.update { map -> map.filterKeys { it in keepIds } }
         _tabs.value = currentList.filter { it.isHome || it.id == current }
         persistSession()
-        _events.tryEmit(
-            BrowserUiEvent.ShowUndoCloseTab(
-                getApplication<Application>().getString(R.string.tabs_closed_undo_msg, records.size)
-            )
-        )
     }
 
     private fun pushClosedBatch(batch: List<ClosedTabRecord>) {
@@ -516,6 +555,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun onTabPageStarted(tabId: String, url: String) {
         adBlocker.resetPageCount(tabId)
+        tabPlayingFrames.remove(tabId)
+        _detectedMediaByTab.update { it - tabId }
         _tabs.update { list ->
             list.map {
                 if (it.id == tabId) {
@@ -590,6 +631,48 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         refreshAdBlockStats()
     }
 
+    fun onTabUrlChanged(
+        tabId: String,
+        url: String?,
+        canBack: Boolean,
+        canForward: Boolean,
+        title: String? = null
+    ) {
+        if (url.isNullOrBlank() || url == "about:blank" || isHomeUrl(url)) return
+        var urlChanged = false
+        var anyChanged = false
+        _tabs.update { list ->
+            list.map { tab ->
+                if (tab.id != tabId || tab.isHome) return@map tab
+                val nextTitle = if (!title.isNullOrBlank() && title != tab.title) title else tab.title
+                val nextUrl = if (url != tab.url) {
+                    urlChanged = true
+                    url
+                } else tab.url
+                if (nextUrl != tab.url ||
+                    nextTitle != tab.title ||
+                    tab.canGoBack != canBack ||
+                    tab.canGoForward != canForward ||
+                    tab.isNewTab
+                ) {
+                    anyChanged = true
+                    tab.copy(
+                        url = nextUrl,
+                        title = nextTitle,
+                        isNewTab = false,
+                        canGoBack = canBack,
+                        canGoForward = canForward
+                    )
+                } else tab
+            }
+        }
+        if (urlChanged) {
+            persistSession()
+        } else if (anyChanged) {
+            // No need to spam SharedPreferences when only title/history buttons changed
+        }
+    }
+
     fun onTabTitleChanged(tabId: String, title: String?) {
         if (title.isNullOrBlank()) return
         var changed = false
@@ -659,7 +742,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun onRequestBlocked(tabId: String) {
         val total = adBlocker.getTotalBlocked()
-        if (total - lastPersistedBlockedCount >= 10L) {
+        if (total - lastPersistedBlockedCount >= 25L) {
             lastPersistedBlockedCount = total
             repository.saveTotalBlockedPersisted(total)
         }
@@ -745,11 +828,52 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun onTabAudioStateChanged(tabId: String, playing: Boolean) {
-        val current = _tabs.value.firstOrNull { it.id == tabId } ?: return
-        if (current.isAudioPlaying == playing) return
+    fun onTabMainFrameError(tabId: String) {
         _tabs.update { list ->
-            list.map { if (it.id == tabId) it.copy(isAudioPlaying = playing) else it }
+            list.map {
+                if (it.id == tabId && (it.isLoading || it.progress < 100)) {
+                    it.copy(isLoading = false, progress = 100)
+                } else it
+            }
+        }
+    }
+
+    fun onTabAudioStateChanged(tabId: String, playing: Boolean) {
+        onTabFrameAudioStateChanged(tabId, "main", playing)
+    }
+
+    fun onTabFrameAudioStateChanged(tabId: String, frameId: String, playing: Boolean) {
+        val frames = tabPlayingFrames.getOrPut(tabId) { HashSet() }
+        if (playing) {
+            frames.add(frameId)
+        } else {
+            frames.remove(frameId)
+            if (frames.isEmpty()) {
+                tabPlayingFrames.remove(tabId)
+            }
+        }
+        val tabHasAudio = !tabPlayingFrames[tabId].isNullOrEmpty()
+        val current = _tabs.value.firstOrNull { it.id == tabId } ?: return
+        if (current.isAudioPlaying == tabHasAudio) return
+        _tabs.update { list ->
+            list.map { if (it.id == tabId) it.copy(isAudioPlaying = tabHasAudio) else it }
+        }
+    }
+
+    fun setTabSleeping(tabId: String, sleeping: Boolean) {
+        val current = _tabs.value.firstOrNull { it.id == tabId } ?: return
+        if (current.isHome || current.isNewTab) return
+        if (current.isSleeping == sleeping && (!sleeping || (!current.isLoading && !current.isAudioPlaying))) return
+        _tabs.update { list ->
+            list.map {
+                if (it.id == tabId) {
+                    if (sleeping) {
+                        it.copy(isSleeping = true, isLoading = false, progress = 100, isAudioPlaying = false)
+                    } else {
+                        it.copy(isSleeping = false)
+                    }
+                } else it
+            }
         }
     }
 
@@ -770,9 +894,19 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val active = getActiveTab()
         if (active.isNewTab) return
         if (active.isLoading) {
+            _tabs.update { list ->
+                list.map {
+                    if (it.id == active.id) it.copy(isLoading = false, progress = 100) else it
+                }
+            }
             _events.tryEmit(BrowserUiEvent.StopTab(active.id))
         } else {
-            _events.tryEmit(BrowserUiEvent.ReloadTab(active.id))
+            _tabs.update { list ->
+                list.map {
+                    if (it.id == active.id) it.copy(isLoading = true, progress = 10) else it
+                }
+            }
+            _events.tryEmit(BrowserUiEvent.ReloadTab(active.id, active.url))
         }
     }
 
@@ -811,6 +945,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
+    fun setPauseHistory(enabled: Boolean) {
+        repository.setPauseHistory(enabled)
+    }
+
     fun setAutoUpdateProviders(enabled: Boolean) {
         repository.setAutoUpdateProviders(enabled)
     }
@@ -830,20 +968,32 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     // ---------- BOOKMARK SHEET ----------
-    fun openBookmarkSheetForCurrentTab() {
+    fun openBookmarkSheetForCurrentTab(liveUrl: String? = null, liveTitle: String? = null) {
         val active = getActiveTab()
-        if (active.isHome || active.isNewTab || isHomeUrl(active.url)) {
+        val effectiveUrl = liveUrl
+            ?.takeIf { it.isNotBlank() && it != "about:blank" }
+            ?: active.url
+        val effectiveTitle = liveTitle
+            ?.takeIf { it.isNotBlank() }
+            ?: active.title
+        if (active.isHome || active.isNewTab || isHomeUrl(effectiveUrl)) {
             _events.tryEmit(BrowserUiEvent.ShowMessage("Ana sayfa (Xopener) yer imine eklenemez"))
             return
         }
-        val existing = repository.findBookmark(active.url)
-        val suggestedSite = existing?.site ?: XopenerTxtCodec.extractSuggestedSite(active.url).orEmpty()
+        if (effectiveUrl != active.url) {
+            onTabUrlChanged(active.id, effectiveUrl, active.canGoBack, active.canGoForward, effectiveTitle)
+        }
+        val existing = repository.findBookmark(effectiveUrl)
+        val suggestedSite = existing?.site ?: XopenerTxtCodec.extractSuggestedSite(effectiveUrl).orEmpty()
+        val rememberedCatalogId = repository.getLastBookmarkCatalogId()?.takeIf { savedId ->
+            document.value.catalogs.any { it.id == savedId }
+        }
         _bookmarkSheet.value = BookmarkDialogState(
             existingLink = existing,
-            initialName = existing?.name ?: active.title.ifBlank { active.url },
-            initialUrl = existing?.url ?: active.url,
+            initialName = existing?.name ?: effectiveTitle.ifBlank { effectiveUrl },
+            initialUrl = existing?.url ?: effectiveUrl,
             initialSite = suggestedSite,
-            initialCatalogId = existing?.catalogId
+            initialCatalogId = existing?.catalogId ?: rememberedCatalogId
         )
     }
 
@@ -861,6 +1011,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             val result = repository.addOrUpdateBookmark(name, url, catalogId, site, previousUrl)
             result.onSuccess { info ->
+                repository.setLastBookmarkCatalogId(catalogId)
                 pushCurrentDataToXopener(forcePushEmpty = false)
                 if (_activeTabId.value != HOME_TAB_ID) {
                     pendingXopenerPush = true
@@ -897,6 +1048,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun createCatalog(id: String, name: String, onCreated: (String) -> Unit) {
         viewModelScope.launch {
             repository.createCatalog(id, name).onSuccess { cat ->
+                repository.setLastBookmarkCatalogId(cat.id)
                 pushCurrentDataToXopener(forcePushEmpty = false)
                 if (_activeTabId.value != HOME_TAB_ID) {
                     pendingXopenerPush = true
@@ -951,17 +1103,272 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    fun showWebContextMenu(linkUrl: String?, linkText: String?, imageUrl: String?) {
-        if (linkUrl.isNullOrBlank() && imageUrl.isNullOrBlank()) return
+    fun showWebContextMenu(
+        linkUrl: String?,
+        linkText: String?,
+        imageUrl: String?,
+        videoUrl: String? = null
+    ) {
+        if (linkUrl.isNullOrBlank() && imageUrl.isNullOrBlank() && videoUrl.isNullOrBlank()) return
         _contextMenuState.value = WebContextMenuState(
             linkUrl = linkUrl?.takeIf { it.isNotBlank() },
             linkText = linkText?.trim()?.takeIf { it.isNotBlank() },
-            imageUrl = imageUrl?.takeIf { it.isNotBlank() }
+            imageUrl = imageUrl?.takeIf { it.isNotBlank() },
+            videoUrl = videoUrl?.takeIf { it.isNotBlank() }
         )
     }
 
     fun dismissWebContextMenu() {
         _contextMenuState.value = null
+    }
+
+    // ---------- DOWNLOADS, STREAM DETECTION & LOCAL FILES ----------
+    fun setShowDownloadsScreen(show: Boolean) {
+        _showDownloadsScreen.value = show
+    }
+
+    fun setShowDetectedMediaSheet(show: Boolean) {
+        _showDetectedMediaSheet.value = show
+    }
+
+    fun setShowVpnSheet(show: Boolean) {
+        _showVpnSheet.value = show
+    }
+
+    fun requestOpenLocalFile() {
+        _events.tryEmit(BrowserUiEvent.RequestOpenLocalFile)
+    }
+
+    fun requestImportVpnConfig() {
+        _events.tryEmit(BrowserUiEvent.RequestImportVpnConfig)
+    }
+
+    fun dismissLocalViewer() {
+        _localViewerTarget.value = null
+    }
+
+    fun getTabUrl(tabId: String): String? = _tabs.value.firstOrNull { it.id == tabId }?.url
+
+    fun onMediaStreamDetected(tabId: String, media: DetectedMedia) {
+        if (tabId == HOME_TAB_ID) return
+        _detectedMediaByTab.update { map ->
+            val current = map[tabId].orEmpty()
+            if (current.any { it.url == media.url }) return@update map
+            // Prioritize HLS/DASH/MP4 and cap at 20 per tab
+            val next = (listOf(media) + current).take(20)
+            map + (tabId to next)
+        }
+    }
+
+    fun startDirectDownload(
+        url: String,
+        userAgent: String? = null,
+        contentDisposition: String? = null,
+        mimeType: String? = null,
+        suggestedTitle: String? = null,
+        referer: String? = null
+    ) {
+        _events.tryEmit(BrowserUiEvent.RequestNotificationPermission)
+        downloadManager.enqueueDirectDownload(
+            url = url,
+            userAgent = userAgent,
+            contentDisposition = contentDisposition,
+            mimeType = mimeType,
+            suggestedTitle = suggestedTitle,
+            referer = referer
+        ).onSuccess { rec ->
+            _events.tryEmit(BrowserUiEvent.ShowDownloadStarted(rec.title))
+        }.onFailure { err ->
+            _events.tryEmit(BrowserUiEvent.ShowMessage(err.message ?: "İndirme başlatılamadı"))
+        }
+    }
+
+    fun startMediaStreamDownload(media: DetectedMedia, pageTitle: String? = null, userAgent: String? = null) {
+        _events.tryEmit(BrowserUiEvent.RequestNotificationPermission)
+        downloadManager.enqueueMediaStream(
+            media = media,
+            pageTitle = pageTitle,
+            userAgent = userAgent
+        ) { result ->
+            result.onSuccess { rec ->
+                _events.tryEmit(BrowserUiEvent.ShowDownloadStarted(rec.title))
+            }.onFailure { err ->
+                _events.tryEmit(BrowserUiEvent.ShowMessage(err.message ?: "İndirme başlatılamadı"))
+            }
+        }
+    }
+
+    fun startVideoUrlDownload(videoUrl: String, pageTitle: String? = null, pageUrl: String? = null, userAgent: String? = null) {
+        if (MediaStreamDetector.isYouTubeUrl(videoUrl) || MediaStreamDetector.isYouTubeUrl(pageUrl.orEmpty())) {
+            _events.tryEmit(BrowserUiEvent.ShowMessage(getApplication<Application>().getString(R.string.downloads_youtube_blocked)))
+            return
+        }
+        val lower = videoUrl.lowercase(Locale.ROOT)
+        val type = when {
+            lower.contains(".m3u8") -> MediaStreamType.HLS
+            lower.contains(".mpd") -> MediaStreamType.DASH
+            else -> MediaStreamType.MP4
+        }
+        startMediaStreamDownload(
+            media = DetectedMedia(
+                url = videoUrl,
+                type = type,
+                title = pageTitle?.takeIf { it.isNotBlank() } ?: "video",
+                mimeType = type.mimeType,
+                pageUrl = pageUrl.orEmpty()
+            ),
+            pageTitle = pageTitle,
+            userAgent = userAgent
+        )
+    }
+
+    fun openDownloadRecord(record: DownloadRecord) {
+        if (record.backend == DownloadBackend.MEDIA3 && record.media3RequestId != null) {
+            _localViewerTarget.value = LocalViewerTarget.Media3Offline(
+                requestId = record.media3RequestId,
+                title = record.title
+            )
+            return
+        }
+        val uri = downloadManager.getDownloadedContentUri(record)
+        if (uri == null) {
+            _events.tryEmit(BrowserUiEvent.ShowMessage(getApplication<Application>().getString(R.string.downloads_open_failed)))
+            return
+        }
+        openLocalFileUri(uri, record.mimeType, record.title)
+    }
+
+    fun shareDownloadRecord(record: DownloadRecord) {
+        val intent = downloadManager.buildShareIntent(record) ?: run {
+            _events.tryEmit(BrowserUiEvent.ShowMessage(getApplication<Application>().getString(R.string.downloads_open_failed)))
+            return
+        }
+        runCatching {
+            val chooser = Intent.createChooser(intent, record.title).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            getApplication<Application>().startActivity(chooser)
+        }.onFailure {
+            _events.tryEmit(BrowserUiEvent.ShowMessage(getApplication<Application>().getString(R.string.downloads_open_failed)))
+        }
+    }
+
+    fun openLocalFileUri(uri: Uri, mimeHint: String? = null, titleHint: String? = null) {
+        val app = getApplication<Application>()
+        val mime = (mimeHint?.takeIf { it.isNotBlank() && it != "*/*" }
+            ?: runCatching { app.contentResolver.getType(uri) }.getOrNull()
+            ?: "").lowercase(Locale.ROOT)
+        val displayName = titleHint?.takeIf { it.isNotBlank() }
+            ?: queryUriDisplayName(uri)
+            ?: uri.lastPathSegment
+            ?: "Dosya"
+        val lowerName = displayName.lowercase(Locale.ROOT)
+
+        when {
+            mime.startsWith("video/") || lowerName.endsWith(".mp4") || lowerName.endsWith(".mkv") ||
+                lowerName.endsWith(".webm") || lowerName.endsWith(".mov") -> {
+                _localViewerTarget.value = LocalViewerTarget.VideoUri(uri = uri, title = displayName)
+            }
+            mime.startsWith("image/") || lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg") ||
+                lowerName.endsWith(".png") || lowerName.endsWith(".webp") || lowerName.endsWith(".gif") -> {
+                _localViewerTarget.value = LocalViewerTarget.ImageUri(uri = uri, title = displayName)
+            }
+            mime.contains("html") || lowerName.endsWith(".html") || lowerName.endsWith(".htm") -> {
+                viewModelScope.launch {
+                    val token = UUID.randomUUID().toString().replace("-", "").take(16)
+                    val destFile = File(localHtmlDir, "$token.html")
+                    val copied = withContext(Dispatchers.IO) {
+                        runCatching {
+                            app.contentResolver.openInputStream(uri)?.use { input ->
+                                destFile.outputStream().use { out -> input.copyTo(out) }
+                            } ?: error("Dosya okunamadı")
+                        }.isSuccess
+                    }
+                    if (copied) {
+                        localHtmlFiles[token] = destFile
+                        val virtualUrl = "$XOPENER_ORIGIN/local/$token.html"
+                        _showDownloadsScreen.value = false
+                        openNewTab(virtualUrl, makeActive = true)
+                    } else {
+                        _events.tryEmit(BrowserUiEvent.ShowMessage(app.getString(R.string.downloads_open_failed)))
+                    }
+                }
+            }
+            else -> {
+                // Fallback to system viewer for PDFs, ZIPs, APKs, etc.
+                runCatching {
+                    val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(uri, mime.ifBlank { "*/*" })
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    app.startActivity(viewIntent)
+                }.onFailure {
+                    _events.tryEmit(BrowserUiEvent.ShowMessage(app.getString(R.string.viewer_unsupported_file)))
+                }
+            }
+        }
+    }
+
+    fun openLocalHtmlStream(path: String): InputStream? {
+        if (!path.startsWith("/local/") || !path.endsWith(".html")) return null
+        val token = path.removePrefix("/local/").removeSuffix(".html")
+        if (!token.matches(Regex("^[a-f0-9]{8,32}$"))) return null
+        val file = localHtmlFiles[token] ?: File(localHtmlDir, "$token.html").takeIf { it.exists() } ?: return null
+        return runCatching { file.inputStream() }.getOrNull()
+    }
+
+    private fun queryUriDisplayName(uri: Uri): String? {
+        return runCatching {
+            getApplication<Application>().contentResolver
+                .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+        }.getOrNull()
+    }
+
+    // ---------- WIREGUARD VPN ----------
+    fun toggleVpn(enable: Boolean) {
+        if (enable) {
+            val prepareIntent = vpnManager.prepareVpnIntent()
+            if (prepareIntent != null) {
+                _events.tryEmit(BrowserUiEvent.RequestVpnConnectPermission)
+            } else {
+                connectVpnConfirmed()
+            }
+        } else {
+            vpnManager.disconnect()
+        }
+    }
+
+    fun connectVpnConfirmed() {
+        vpnManager.connect { err ->
+            _events.tryEmit(BrowserUiEvent.ShowMessage(err))
+        }
+    }
+
+    fun onVpnPermissionDenied() {
+        _events.tryEmit(BrowserUiEvent.ShowMessage(getApplication<Application>().getString(R.string.vpn_permission_denied)))
+    }
+
+    fun importWireGuardConfig(uri: Uri) {
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            vpnManager.importConfigFromUri(uri)
+                .onSuccess { info ->
+                    _events.tryEmit(BrowserUiEvent.ShowMessage(app.getString(R.string.vpn_imported_toast, info.name)))
+                }
+                .onFailure { err ->
+                    _events.tryEmit(
+                        BrowserUiEvent.ShowMessage(
+                            app.getString(R.string.vpn_invalid_conf_toast, err.message ?: "Bilinmeyen hata")
+                        )
+                    )
+                }
+        }
+    }
+
+    fun removeVpnProfile() {
+        vpnManager.removeProfile()
+        _events.tryEmit(BrowserUiEvent.ShowMessage(getApplication<Application>().getString(R.string.vpn_removed_toast)))
     }
 
     // ---------- AD BLOCK PROVIDERS ----------

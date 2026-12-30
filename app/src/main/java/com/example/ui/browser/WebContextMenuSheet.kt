@@ -15,9 +15,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.ImageSearch
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.TextFields
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -49,7 +51,11 @@ fun WebContextMenuSheet(
     onCopyLinkText: (String) -> Unit,
     onSearchImageGoogle: (String) -> Unit,
     onOpenImageNewTab: (String) -> Unit,
-    onCopyImageUrl: (String) -> Unit
+    onCopyImageUrl: (String) -> Unit,
+    onDownloadImage: (String) -> Unit,
+    onDownloadVideo: (String) -> Unit,
+    onOpenVideoNewTab: (String) -> Unit,
+    onCopyVideoUrl: (String) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
@@ -68,10 +74,11 @@ fun WebContextMenuSheet(
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             val previewTitle = state.linkText?.takeIf { it.isNotBlank() }
+                ?: state.videoUrl
                 ?: state.linkUrl
                 ?: state.imageUrl
                 ?: ""
-            val previewUrl = state.linkUrl ?: state.imageUrl.orEmpty()
+            val previewUrl = state.videoUrl ?: state.linkUrl ?: state.imageUrl.orEmpty()
 
             Surface(
                 shape = RoundedCornerShape(14.dp),
@@ -86,10 +93,10 @@ fun WebContextMenuSheet(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Icon(
-                        imageVector = if (state.imageUrl != null && state.linkUrl == null) {
-                            Icons.Rounded.Image
-                        } else {
-                            Icons.Rounded.Link
+                        imageVector = when {
+                            state.videoUrl != null -> Icons.Rounded.Movie
+                            state.imageUrl != null && state.linkUrl == null -> Icons.Rounded.Image
+                            else -> Icons.Rounded.Link
                         },
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.primary,
@@ -171,12 +178,57 @@ fun WebContextMenuSheet(
                     }
                 )
                 ContextActionRow(
+                    icon = Icons.Rounded.Download,
+                    label = stringResource(R.string.ctx_download_image),
+                    testTag = "ctx_download_image",
+                    onClick = {
+                        onDismiss()
+                        onDownloadImage(state.imageUrl)
+                    }
+                )
+                ContextActionRow(
                     icon = Icons.Rounded.ContentCopy,
                     label = stringResource(R.string.ctx_copy_image_url),
                     testTag = "ctx_copy_image_url",
                     onClick = {
                         onDismiss()
                         onCopyImageUrl(state.imageUrl)
+                    }
+                )
+            }
+
+            if (!state.videoUrl.isNullOrBlank()) {
+                if (!state.linkUrl.isNullOrBlank() || !state.imageUrl.isNullOrBlank()) {
+                    HorizontalDivider(
+                        color = MaterialTheme.colorScheme.outlineVariant,
+                        modifier = Modifier.padding(vertical = 4.dp)
+                    )
+                }
+                ContextActionRow(
+                    icon = Icons.Rounded.Download,
+                    label = stringResource(R.string.ctx_download_video),
+                    testTag = "ctx_download_video",
+                    onClick = {
+                        onDismiss()
+                        onDownloadVideo(state.videoUrl)
+                    }
+                )
+                ContextActionRow(
+                    icon = Icons.AutoMirrored.Rounded.OpenInNew,
+                    label = stringResource(R.string.ctx_open_video_new_tab),
+                    testTag = "ctx_open_video_new_tab",
+                    onClick = {
+                        onDismiss()
+                        onOpenVideoNewTab(state.videoUrl)
+                    }
+                )
+                ContextActionRow(
+                    icon = Icons.Rounded.ContentCopy,
+                    label = stringResource(R.string.ctx_copy_video_url),
+                    testTag = "ctx_copy_video_url",
+                    onClick = {
+                        onDismiss()
+                        onCopyVideoUrl(state.videoUrl)
                     }
                 )
             }

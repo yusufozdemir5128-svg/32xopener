@@ -163,6 +163,8 @@
     <string name="tabs_undo_last_closed">Son kapatılanı geri al</string>
     <string name="settings_remember_session">Oturumu Koru (Sekmeleri Hatırla)</string>
     <string name="settings_remember_session_desc">Uygulamayı kapatıp açtığında açık sekmeleri geri yükler</string>
+    <string name="settings_pause_history">Geçmişi Duraklat</string>
+    <string name="settings_pause_history_desc">Yeni ziyaret edilen siteleri geçmişe kaydetmez</string>
     <string name="settings_auto_update_providers">Otomatik Liste Güncelleme</string>
     <string name="settings_auto_update_providers_desc">Etkin reklam listelerini günde bir arka planda yeniler</string>
     <string name="settings_presets_title">Hazır Listeler (Tek Dokunuş)</string>
@@ -184,4 +186,80 @@
     <string name="cd_site_data">Site Verileri ve Çerezler</string>
     <string name="cd_audio_playing">Ses oynatılıyor</string>
     <string name="link_opened_background_toast">Arka planda yeni sekmede açıldı</string>
+    <string name="tab_sleeping_badge">Uykuda</string>
+
+    <!-- Downloads & Stream Detection -->
+    <string name="menu_downloads">İndirmeler</string>
+    <string name="menu_open_local_file">Dosya Aç (Video / Foto / HTML)</string>
+    <string name="menu_vpn">WireGuard VPN</string>
+    <string name="downloads_title">İndirmeler</string>
+    <string name="downloads_empty_title">Henüz indirme yok</string>
+    <string name="downloads_empty_desc">Sitelerden indirdiğiniz dosyalar ve yakalanan videolar burada görünür.</string>
+    <string name="downloads_clear_completed">Temizle</string>
+    <string name="downloads_filter_all">Tümü</string>
+    <string name="downloads_filter_active">Devam Eden</string>
+    <string name="downloads_filter_completed">Tamamlanan</string>
+    <string name="downloads_filter_streams">Video Akışı</string>
+    <string name="downloads_status_queued">Sırada</string>
+    <string name="downloads_status_downloading">İndiriliyor</string>
+    <string name="downloads_status_paused">Duraklatıldı</string>
+    <string name="downloads_status_completed">Tamamlandı</string>
+    <string name="downloads_status_failed">Başarısız</string>
+    <string name="downloads_action_open">Aç</string>
+    <string name="downloads_action_play">Oynat</string>
+    <string name="downloads_action_share">Paylaş</string>
+    <string name="downloads_action_retry">Tekrar Dene</string>
+    <string name="downloads_action_pause">Duraklat</string>
+    <string name="downloads_action_resume">Devam Et</string>
+    <string name="downloads_action_delete">Sil</string>
+    <string name="downloads_started_toast">İndirme başlatıldı: %1$s</string>
+    <string name="downloads_open_action">Görüntüle</string>
+    <string name="downloads_drm_blocked">DRM korumalı içerikler indirilemez</string>
+    <string name="downloads_youtube_blocked">YouTube indirmeleri desteklenmiyor</string>
+    <string name="downloads_open_failed">Dosya açılamadı</string>
+    <string name="downloads_channel_name">Xopener İndirmeleri</string>
+    <string name="downloads_channel_desc">Video ve dosya indirme bildirimleri</string>
+    <string name="detected_video_pill">İndir (%1$d)</string>
+    <string name="detected_video_sheet_title">Yakalanan Videolar</string>
+    <string name="detected_video_sheet_desc">MP4 dosyaları doğrudan, HLS/DASH akışları Media3 ile indirilir. DRM ve YouTube hariç tutulur.</string>
+    <string name="detected_video_download">İndir</string>
+    <string name="detected_video_view_all">Tüm İndirmeler</string>
+    <string name="ctx_download_video">Videoyu İndir</string>
+    <string name="ctx_open_video_new_tab">Videoyu Yeni Sekmede Aç</string>
+    <string name="ctx_copy_video_url">Video Bağlantısını Kopyala</string>
+    <string name="ctx_download_image">Resmi İndir</string>
+    <string name="ctx_video_url_copied">Video bağlantısı kopyalandı</string>
+    <string name="cd_download_media">İndirilebilir medya</string>
+    <string name="cd_open_file">Dosya Aç</string>
+    <string name="cd_vpn">WireGuard VPN</string>
+
+    <!-- Local File Viewer -->
+    <string name="viewer_close">Kapat</string>
+    <string name="viewer_reset_zoom">Sıfırla</string>
+    <string name="viewer_video_title">Video Oynatıcı</string>
+    <string name="viewer_image_title">Fotoğraf</string>
+    <string name="viewer_unsupported_file">Desteklenmeyen dosya türü</string>
+
+    <!-- WireGuard VPN -->
+    <string name="vpn_title">WireGuard VPN</string>
+    <string name="vpn_status_connected">Bağlı</string>
+    <string name="vpn_status_connecting">Bağlanıyor…</string>
+    <string name="vpn_status_disconnected">Kapalı</string>
+    <string name="vpn_status_error">Bağlantı Hatası</string>
+    <string name="vpn_toggle_on">VPN Bağlı</string>
+    <string name="vpn_toggle_off">VPN Kapalı</string>
+    <string name="vpn_import_conf">.conf Dosyası İçe Aktar</string>
+    <string name="vpn_replace_conf">Yapılandırmayı Değiştir</string>
+    <string name="vpn_remove_conf">Profili Sil</string>
+    <string name="vpn_no_config_title">Profil eklenmedi</string>
+    <string name="vpn_no_config_desc">Bağlanmak için geçerli bir WireGuard (.conf) yapılandırma dosyası içe aktarın.</string>
+    <string name="vpn_label_endpoint">Sunucu</string>
+    <string name="vpn_label_address">Adres</string>
+    <string name="vpn_label_dns">DNS</string>
+    <string name="vpn_label_traffic">Trafik</string>
+    <string name="vpn_imported_toast">WireGuard profili yüklendi: %1$s</string>
+    <string name="vpn_invalid_conf_toast">Geçersiz WireGuard yapılandırması: %1$s</string>
+    <string name="vpn_permission_denied">VPN izni reddedildi</string>
+    <string name="vpn_removed_toast">WireGuard profili kaldırıldı</string>
+    <string name="vpn_key_hidden">Özel anahtar gizli tutulur</string>
 </resources>
