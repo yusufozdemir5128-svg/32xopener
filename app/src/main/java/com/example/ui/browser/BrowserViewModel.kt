@@ -293,17 +293,36 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val tabPlayingFrames = HashMap<String, HashSet<String>>()
     private var lastAutoVpnKey: String? = null
 
+    private var adBlockReloadJob: kotlinx.coroutines.Job? = null
+
     init {
         adBlocker.settings = repository.adBlockSettings.value
-        repository.migrateLegacyFilterCachesIfNeeded()
-        adBlocker.customBlockedDomains = repository.loadMergedCustomBlockedDomains()
         restoreSessionIfEnabled()
+        viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                repository.migrateLegacyFilterCachesIfNeeded()
+                adBlocker.reloadFromFiles(repository.getEnabledProviderFiles())
+            }
+            autoUpdateStaleProvidersIfEnabled()
+        }
         viewModelScope.launch {
             repository.adBlockSettings.collect { settings ->
                 adBlocker.settings = settings
             }
         }
-        autoUpdateStaleProvidersIfEnabled()
+    }
+
+    private suspend fun reloadAdBlockRulesSuspend() {
+        withContext(Dispatchers.IO) {
+            adBlocker.reloadFromFiles(repository.getEnabledProviderFiles())
+        }
+    }
+
+    private fun reloadAdBlockRulesAsync() {
+        adBlockReloadJob?.cancel()
+        adBlockReloadJob = viewModelScope.launch(Dispatchers.IO) {
+            adBlocker.reloadFromFiles(repository.getEnabledProviderFiles())
+        }
     }
 
     private fun restoreSessionIfEnabled() {
@@ -378,7 +397,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 if (result.isSuccess) updatedCount++
             }
             if (updatedCount > 0) {
-                adBlocker.customBlockedDomains = repository.loadMergedCustomBlockedDomains()
+                reloadAdBlockRulesSuspend()
             }
         }
     }
@@ -2316,8 +2335,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             _providerLoading.value = true
             repository.addOrRefreshAdBlockProvider(url, customName)
                 .onSuccess { p ->
-                    adBlocker.customBlockedDomains = repository.loadMergedCustomBlockedDomains()
-                    _events.tryEmit(BrowserUiEvent.ShowMessage("Sağlayıcı eklendi: ${p.name} (${p.domainCount} alan adı)"))
+                    reloadAdBlockRulesSuspend()
+                    _events.tryEmit(BrowserUiEvent.ShowMessage("Sağlayıcı eklendi: ${p.name} (${p.domainCount} kural)"))
                 }
                 .onFailure { err ->
                     _events.tryEmit(BrowserUiEvent.ShowMessage("Liste indirilemedi: ${err.localizedMessage ?: "hata"}"))
@@ -2331,8 +2350,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             _providerLoading.value = true
             repository.addOrRefreshAdBlockProvider(provider.url, provider.name, existingId = provider.id)
                 .onSuccess { p ->
-                    adBlocker.customBlockedDomains = repository.loadMergedCustomBlockedDomains()
-                    _events.tryEmit(BrowserUiEvent.ShowMessage("Güncellendi: ${p.name} (${p.domainCount} alan adı)"))
+                    reloadAdBlockRulesSuspend()
+                    _events.tryEmit(BrowserUiEvent.ShowMessage("Güncellendi: ${p.name} (${p.domainCount} kural)"))
                 }
                 .onFailure { err ->
                     _events.tryEmit(BrowserUiEvent.ShowMessage("Güncellenemedi: ${err.localizedMessage ?: "hata"}"))
@@ -2353,7 +2372,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     .onSuccess { okCount++ }
                     .onFailure { failCount++ }
             }
-            adBlocker.customBlockedDomains = repository.loadMergedCustomBlockedDomains()
+            reloadAdBlockRulesSuspend()
             _providerLoading.value = false
             val msg = if (failCount == 0) {
                 "Tüm listeler güncellendi ($okCount)"
@@ -2366,12 +2385,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun toggleAdBlockProvider(id: String, enabled: Boolean) {
         repository.toggleAdBlockProvider(id, enabled)
-        adBlocker.customBlockedDomains = repository.loadMergedCustomBlockedDomains()
+        reloadAdBlockRulesAsync()
     }
 
     fun removeAdBlockProvider(id: String) {
         repository.removeAdBlockProvider(id)
-        adBlocker.customBlockedDomains = repository.loadMergedCustomBlockedDomains()
+        reloadAdBlockRulesAsync()
         _events.tryEmit(BrowserUiEvent.ShowMessage("Sağlayıcı kaldırıldı"))
     }
 
@@ -2675,9 +2694,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             )
             result.onSuccess { summary ->
                 adBlocker.settings = repository.adBlockSettings.value
-                adBlocker.customBlockedDomains = withContext(Dispatchers.IO) {
-                    repository.loadMergedCustomBlockedDomains()
-                }
+                reloadAdBlockRulesSuspend()
                 adBlocker.setTotalBlocked(repository.getTotalBlockedPersisted())
                 lastPersistedBlockedCount = repository.getTotalBlockedPersisted()
                 refreshAdBlockStats()

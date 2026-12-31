@@ -445,7 +445,8 @@ fun createConfiguredWebView(
                 tabId = tab.id,
                 requestUri = uri,
                 pageHost = currentPageHost,
-                isMainFrame = req.isForMainFrame
+                isMainFrame = req.isForMainFrame,
+                requestHeaders = req.requestHeaders
             )
             if (shouldBlock) {
                 val now = android.os.SystemClock.elapsedRealtime()
@@ -453,7 +454,7 @@ fun createConfiguredWebView(
                 if (now - prev >= 250L && lastBlockedPostMs.compareAndSet(prev, now)) {
                     view?.post { viewModel.onRequestBlocked(tab.id) }
                 }
-                return viewModel.adBlocker.createEmptyBlockedResponse(uri)
+                return viewModel.adBlocker.createBlockedResponse(uri, req.requestHeaders)
             }
 
             // Detect downloadable MP4 / HLS (.m3u8) / DASH (.mpd) / WebM / MOV / MKV streams (excludes YouTube & DRM)

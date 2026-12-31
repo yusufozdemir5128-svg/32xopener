@@ -4,7 +4,7 @@ import android.net.Uri
 import android.webkit.WebResourceResponse
 import com.example.data.AdBlockSettings
 import com.example.data.XOPENER_ASSET_HOST
-import java.io.ByteArrayInputStream
+import java.io.File
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -23,70 +23,21 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
     @Volatile
     var settings: AdBlockSettings = AdBlockSettings()
 
-    private class CompiledFilterRules(
-        val hostBlocked: HashSet<String> = HashSet(),
-        val thirdPartyBlocked: HashSet<String> = HashSet(),
-        val exceptionDomains: HashSet<String> = HashSet(),
-        val pathBlocked: HashMap<String, MutableList<String>> = HashMap(),
-        val thirdPartyPathBlocked: HashMap<String, MutableList<String>> = HashMap()
-    )
-
     @Volatile
-    private var compiledRules: CompiledFilterRules = CompiledFilterRules()
+    private var compiledRules: AdBlockRuleEngine.CompiledFilterRules = AdBlockRuleEngine.CompiledFilterRules()
 
     var customBlockedDomains: Set<String> = emptySet()
         set(value) {
             field = value
-            compiledRules = compileCustomRules(value)
+            compiledRules = AdBlockRuleEngine.compileFromEntries(value)
         }
 
-    private fun compileCustomRules(entries: Set<String>): CompiledFilterRules {
-        val rules = CompiledFilterRules()
-        for (raw in entries) {
-            val entry = raw.trim().lowercase(Locale.ROOT)
-            if (entry.isEmpty()) continue
-            when {
-                entry.startsWith("@@:") -> {
-                    val d = entry.removePrefix("@@:").removePrefix("www.").trimEnd('.')
-                    if (d.contains('.')) rules.exceptionDomains.add(d)
-                }
-                entry.startsWith("3p:") -> {
-                    val d = entry.removePrefix("3p:").removePrefix("www.").trimEnd('.')
-                    if (d.contains('.') && !PROTECTED_ROOT_DOMAINS.contains(d)) {
-                        rules.thirdPartyBlocked.add(d)
-                    }
-                }
-                entry.startsWith("p3:") -> {
-                    val hp = entry.removePrefix("p3:")
-                    val slash = hp.indexOf('/')
-                    if (slash > 2) {
-                        val h = hp.substring(0, slash).removePrefix("www.").trimEnd('.')
-                        val p = hp.substring(slash)
-                        if (h.contains('.') && p.length >= 4) {
-                            rules.thirdPartyPathBlocked.getOrPut(h) { ArrayList(2) }.add(p)
-                        }
-                    }
-                }
-                entry.startsWith("p:") -> {
-                    val hp = entry.removePrefix("p:")
-                    val slash = hp.indexOf('/')
-                    if (slash > 2) {
-                        val h = hp.substring(0, slash).removePrefix("www.").trimEnd('.')
-                        val p = hp.substring(slash)
-                        if (h.contains('.') && p.length >= 4) {
-                            rules.pathBlocked.getOrPut(h) { ArrayList(2) }.add(p)
-                        }
-                    }
-                }
-                else -> {
-                    val d = entry.removePrefix("www.").trimEnd('.')
-                    if (d.contains('.') && !PROTECTED_ROOT_DOMAINS.contains(d)) {
-                        rules.hostBlocked.add(d)
-                    }
-                }
-            }
-        }
-        return rules
+    fun reloadFromFiles(files: List<File>) {
+        compiledRules = AdBlockRuleEngine.compileFromFiles(files)
+    }
+
+    fun reloadFromEntries(entries: Iterable<String>) {
+        compiledRules = AdBlockRuleEngine.compileFromEntries(entries)
     }
 
     fun getTotalBlocked(): Long = totalBlocked.get()
@@ -119,7 +70,8 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
         tabId: String,
         requestUri: Uri,
         pageHost: String?,
-        isMainFrame: Boolean
+        isMainFrame: Boolean,
+        requestHeaders: Map<String, String>? = null
     ): Boolean {
         if (isMainFrame) return false
         val current = settings
@@ -129,57 +81,83 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
         if (host == XOPENER_ASSET_HOST) return false
 
         // Check per-site whitelist
-        val normalizedPageHost = pageHost?.lowercase(Locale.ROOT)?.removePrefix("www.")
+        val normalizedPageHost = pageHost?.lowercase(Locale.ROOT)?.let {
+            if (it.startsWith("www.")) it.substring(4) else it
+        }
         if (normalizedPageHost != null && current.whitelistedHosts.contains(normalizedPageHost)) {
             return false
         }
 
+        val ctx = AdBlockRuleEngine.buildRequestContext(
+            requestUri = requestUri,
+            rawHostLower = host,
+            normalizedPageHost = normalizedPageHost,
+            requestHeaders = requestHeaders
+        )
+
         // Check user-allowed individual resource hosts
-        if (isHostAllowedNormalized(host, current.allowedResourceHosts)) {
+        if (AdBlockRuleEngine.matchesDomainSet(ctx.normalizedHost, current.allowedResourceHosts)) {
             return false
         }
 
-        // Check exact host and all parent domains (host is already lowercased)
-        val normalizedHost = host.trimEnd('.').removePrefix("www.")
-        val isThirdParty = normalizedPageHost != null &&
-            normalizedHost != normalizedPageHost &&
-            !normalizedHost.endsWith(".$normalizedPageHost")
-        val isSameOrParentOfPage = normalizedPageHost != null &&
-            (normalizedHost == normalizedPageHost || normalizedPageHost.endsWith(".$normalizedHost"))
-        val pathLower = (requestUri.encodedPath ?: "").lowercase(Locale.ROOT)
         val rules = compiledRules
 
-        // 1. Built-in verified ad/tracker networks
-        if (matchesDomainSet(host, BLOCKED_DOMAINS) && !isSameOrParentOfPage) {
+        // 1. $important block rules (highest precedence, matches uBlock Origin)
+        if (rules.importantByHost.isNotEmpty() && AdBlockRuleEngine.matchesScopedMap(ctx, rules.importantByHost)) {
             recordBlock(tabId, host)
             return true
         }
 
-        // 2. Respect filter-list exception rules (@@||domain^)
-        if (!isHostAllowedNormalized(host, rules.exceptionDomains)) {
-            // 3. Custom host rules (never self-block the current site or its parent root)
-            if (!isSameOrParentOfPage && matchesDomainSet(host, rules.hostBlocked)) {
+        // 2. Respect ALL filter-list exception rules (@@||domain^ & @@||...$domain=...) BEFORE built-in & custom blocks
+        if (AdBlockRuleEngine.matchesDomainSet(ctx.normalizedHost, rules.exceptionDomains) ||
+            (rules.scopedExceptionByHost.isNotEmpty() && AdBlockRuleEngine.matchesScopedMap(ctx, rules.scopedExceptionByHost))
+        ) {
+            return false
+        }
+
+        // 3. Built-in verified ad/tracker/video-ad networks (never self-block the current site or its parent)
+        if (!ctx.isSameOrParentOfPage && AdBlockRuleEngine.matchesDomainSet(host, BLOCKED_DOMAINS)) {
+            recordBlock(tabId, host)
+            return true
+        }
+
+        // 4. Video stream protection: prevent generic/overbroad custom lists from silently killing real video streams
+        if (ctx.isVideoContentAsset && !ctx.isVideoAdHint) {
+            return false
+        }
+
+        // 5. Custom host rules (never self-block the current site or its parent root)
+        if (!ctx.isSameOrParentOfPage && AdBlockRuleEngine.matchesDomainSet(ctx.normalizedHost, rules.hostBlocked)) {
+            recordBlock(tabId, host)
+            return true
+        }
+
+        // 6. Third-party-only host rules (||domain^$3p — Referer-aware for embedded video iframes)
+        if (ctx.isThirdParty && AdBlockRuleEngine.matchesDomainSet(ctx.normalizedHost, rules.thirdPartyBlocked)) {
+            recordBlock(tabId, host)
+            return true
+        }
+
+        // 7. Full scoped uBlock/ABP/AdGuard rules ($domain=, $script, $xhr, $subdocument, $image, $media, *-paths)
+        if (rules.scopedBlockByHost.isNotEmpty() && AdBlockRuleEngine.matchesScopedMap(ctx, rules.scopedBlockByHost)) {
+            recordBlock(tabId, host)
+            return true
+        }
+
+        // 8. Simple path-specific rules (||host/path^)
+        if (ctx.lowerPath.isNotEmpty()) {
+            if (AdBlockRuleEngine.matchesPathMap(ctx.normalizedHost, ctx.lowerPath, rules.pathBlocked)) {
                 recordBlock(tabId, host)
                 return true
             }
-            // 4. Third-party-only filter rules (||domain^$third-party)
-            if (isThirdParty && matchesDomainSet(host, rules.thirdPartyBlocked)) {
-                recordBlock(tabId, host)
-                return true
-            }
-            // 5. Path-specific rules (||host/path^) — blocks ONLY matching path, never the whole site
-            if (pathLower.isNotEmpty() && matchesPathMap(normalizedHost, pathLower, rules.pathBlocked)) {
-                recordBlock(tabId, host)
-                return true
-            }
-            if (isThirdParty && pathLower.isNotEmpty() && matchesPathMap(normalizedHost, pathLower, rules.thirdPartyPathBlocked)) {
+            if (ctx.isThirdParty && AdBlockRuleEngine.matchesPathMap(ctx.normalizedHost, ctx.lowerPath, rules.thirdPartyPathBlocked)) {
                 recordBlock(tabId, host)
                 return true
             }
         }
 
-        // 6. Fast third-party ad/tracker path heuristic
-        if (isThirdParty && isBlockedPath(pathLower)) {
+        // 9. Fast third-party ad/tracker path heuristic
+        if (ctx.isThirdParty && isBlockedPath(ctx.lowerPath)) {
             recordBlock(tabId, host)
             return true
         }
@@ -227,22 +205,15 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
         return DOWNLOAD_PATH_HINT_REGEX.containsMatchIn(lower)
     }
 
+    fun createBlockedResponse(
+        requestUri: Uri? = null,
+        requestHeaders: Map<String, String>? = null
+    ): WebResourceResponse {
+        return AdBlockRuleEngine.createBlockedResponse(requestUri, requestHeaders)
+    }
+
     fun createEmptyBlockedResponse(requestUri: Uri? = null): WebResourceResponse {
-        val path = requestUri?.path?.lowercase(Locale.ROOT).orEmpty()
-        val mime = when {
-            path.endsWith(".js") || path.endsWith(".mjs") -> "text/javascript"
-            path.endsWith(".css") -> "text/css"
-            path.endsWith(".json") -> "application/json"
-            else -> "text/plain"
-        }
-        return WebResourceResponse(
-            mime,
-            "UTF-8",
-            200,
-            "OK",
-            mapOf("Cache-Control" to "no-store"),
-            ByteArrayInputStream(ByteArray(0))
-        )
+        return AdBlockRuleEngine.createBlockedResponse(requestUri, null)
     }
 
     fun isDomainBlocked(rawHost: String): Boolean {
@@ -250,55 +221,16 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
     }
 
     private fun isHostAllowedNormalized(lowerHost: String, allowedHosts: Set<String>): Boolean {
-        if (allowedHosts.isEmpty()) return false
-        var host = lowerHost.trimEnd('.').removePrefix("www.")
-        while (host.isNotEmpty()) {
-            if (allowedHosts.contains(host)) return true
-            val dot = host.indexOf('.')
-            if (dot < 0 || dot == host.lastIndex) break
-            host = host.substring(dot + 1)
-        }
-        return false
-    }
-
-    private fun matchesDomainSet(lowerHost: String, set: Set<String>): Boolean {
-        if (set.isEmpty()) return false
-        var host = lowerHost.trimEnd('.')
-        while (host.isNotEmpty()) {
-            if (set.contains(host)) return true
-            val dot = host.indexOf('.')
-            if (dot < 0 || dot == host.lastIndex) break
-            host = host.substring(dot + 1)
-        }
-        return false
-    }
-
-    private fun matchesPathMap(
-        lowerHost: String,
-        lowerPath: String,
-        map: Map<String, List<String>>
-    ): Boolean {
-        if (map.isEmpty()) return false
-        var host = lowerHost.trimEnd('.')
-        while (host.isNotEmpty()) {
-            val prefixes = map[host]
-            if (prefixes != null) {
-                for (i in prefixes.indices) {
-                    if (lowerPath.startsWith(prefixes[i])) return true
-                }
-            }
-            val dot = host.indexOf('.')
-            if (dot < 0 || dot == host.lastIndex) break
-            host = host.substring(dot + 1)
-        }
-        return false
+        val clean = lowerHost.trimEnd('.').let { if (it.startsWith("www.")) it.substring(4) else it }
+        return AdBlockRuleEngine.matchesDomainSet(clean, allowedHosts)
     }
 
     private fun isDomainBlockedNormalized(lowerHost: String): Boolean {
-        if (matchesDomainSet(lowerHost, BLOCKED_DOMAINS)) return true
+        val clean = lowerHost.trimEnd('.').let { if (it.startsWith("www.")) it.substring(4) else it }
         val rules = compiledRules
-        if (isHostAllowedNormalized(lowerHost, rules.exceptionDomains)) return false
-        return matchesDomainSet(lowerHost, rules.hostBlocked)
+        if (AdBlockRuleEngine.matchesDomainSet(clean, rules.exceptionDomains)) return false
+        if (AdBlockRuleEngine.matchesDomainSet(lowerHost, BLOCKED_DOMAINS)) return true
+        return AdBlockRuleEngine.matchesDomainSet(clean, rules.hostBlocked)
     }
 
     fun getBuiltInDomainCount(): Int = BLOCKED_DOMAINS.size
@@ -2354,7 +2286,6 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
             })();
         """.trimIndent()
 
-        private val DOMAIN_TOKEN_REGEX = Regex("^[a-z0-9_.-]+\\.(?:[a-z]{2,}|xn--[a-z0-9-]{2,})$")
         private val DOWNLOAD_PATH_HINT_REGEX = Regex(
             "(\\.(zip|rar|7z|pdf|apk|xapk|apks|ipa|mp4|m4v|mkv|webm|mov|mp3|m4a|aac|ogg|wav|flac|png|jpe?g|webp|gif|svg|doc|docx|xls|xlsx|ppt|pptx|csv|txt|json|xml|exe|msi|dmg|iso|tar|gz|bz2|xz|epub|mobi)(\\?|\$|#)|[/?&](download|dl=1|dl=|attachment|export|getfile|file=|force_download|download_file|rscd=|response-content-disposition|x-amz-signature|x-goog-signature)=?|/(dl|d|download|downloads|get|file|files|export|media|attachments?)/)",
             RegexOption.IGNORE_CASE
@@ -2385,181 +2316,8 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
             "login.salesforce.com"
         )
 
-        // Exact root domains that must NEVER be turned into blanket whole-domain blocks by generic filter lists
-        private val PROTECTED_ROOT_DOMAINS: HashSet<String> = hashSetOf(
-            "google.com", "google.com.tr", "youtube.com", "youtu.be", "googlevideo.com", "ytimg.com",
-            "gstatic.com", "googleapis.com", "ggpht.com", "googleusercontent.com",
-            "cloudflare.com", "cdnjs.cloudflare.com", "challenges.cloudflare.com", "cloudflareinsights.com",
-            "jsdelivr.net", "cdn.jsdelivr.net", "unpkg.com", "esm.sh",
-            "github.com", "githubusercontent.com", "raw.githubusercontent.com", "githubassets.com", "gitlab.com",
-            "facebook.com", "fbcdn.net", "instagram.com", "cdninstagram.com", "whatsapp.com", "whatsapp.net",
-            "x.com", "twitter.com", "twimg.com", "t.co",
-            "reddit.com", "redditstatic.com", "redditmedia.com", "redd.it",
-            "wikipedia.org", "wikimedia.org", "wikimediafoundation.org",
-            "twitch.tv", "ttvnw.net", "jtvnw.net", "spotify.com", "scdn.co",
-            "apple.com", "icloud.com", "mzstatic.com",
-            "microsoft.com", "live.com", "office.com", "office.net", "bing.com", "azureedge.net",
-            "amazon.com", "amazonaws.com", "cloudfront.net", "akamaihd.net", "akamaized.net", "fastly.net",
-            "hcaptcha.com", "recaptcha.net", "netflix.com", "nflxvideo.net",
-            "discord.com", "discordapp.com", "discordapp.net", "telegram.org", "t.me",
-            "tiktok.com", "tiktokcdn.com", "vimeo.com", "vimeocdn.com", "dailymotion.com",
-            "jquery.com", "code.jquery.com", "bootstrapcdn.com", "fontawesome.com", "use.fontawesome.com",
-            "stripe.com", "paypal.com", "paypalobjects.com", "shopify.com", "wordpress.com", "wp.com"
-        )
-
-        private val UNSUPPORTED_FILTER_MODIFIERS = arrayOf(
-            "removeparam", "redirect", "redirect-rule", "csp", "permissions", "header",
-            "replace", "jsonprune", "uritransform", "badfilter", "generichide", "elemhide",
-            "specifichide", "genericblock", "inline-script", "inline-font", "document", "doc",
-            "popup", "popunder", "method", "denyallow", "domain=", "from=", "to=",
-            "~third-party", "~3p", "first-party", "1p", "strict1p", "strict3p", "webrtc",
-            "empty", "mp4", "noop", "ehide", "ghide", "shide", "stylesheet", "css",
-            "image", "img", "font", "media", "ping", "beacon", "object"
-        )
-
-        private fun normalizeValidDomain(raw: String?): String? {
-            val d = raw?.lowercase(Locale.ROOT)?.removePrefix("*.")?.removePrefix(".")?.removePrefix("www.")?.trimEnd('.') ?: return null
-            if (d.length <= 3 || !d.contains('.') || d == "localhost") return null
-            return if (DOMAIN_TOKEN_REGEX.matches(d)) d else null
-        }
-
-        private fun analyzeFilterOptions(rawOptions: String?): Int {
-            // Returns: 0 = safe unconditional, 1 = safe third-party only, -1 = skip (would overblock / unsupported modifier)
-            if (rawOptions.isNullOrBlank()) return 0
-            val lower = rawOptions.lowercase(Locale.ROOT)
-            val tokens = lower.split(',').map { it.trim() }.filter { it.isNotEmpty() }
-            if (tokens.isEmpty()) return 0
-            var thirdPartyOnly = false
-            for (tok in tokens) {
-                if (tok == "third-party" || tok == "3p") {
-                    thirdPartyOnly = true
-                    continue
-                }
-                if (tok == "important" || tok == "all") continue
-                if (tok == "script" || tok == "subdocument" || tok == "xmlhttprequest" || tok == "xhr") {
-                    // Only safe when combined with third-party; handled after loop
-                    continue
-                }
-                if (UNSUPPORTED_FILTER_MODIFIERS.any { tok == it || tok.startsWith(it) }) {
-                    return -1
-                }
-                // Any unknown/negated modifier -> conservatively skip instead of breaking websites
-                return -1
-            }
-            val hasTypeRestriction = tokens.any {
-                it == "script" || it == "subdocument" || it == "xmlhttprequest" || it == "xhr"
-            }
-            if (hasTypeRestriction && !thirdPartyOnly) return -1
-            return if (thirdPartyOnly) 1 else 0
-        }
-
-        fun parseFilterList(rawText: String, maxDomains: Int = 120_000): Set<String> {
-            val result = HashSet<String>()
-            val lines = rawText.lineSequence()
-            for (rawLine in lines) {
-                if (result.size >= maxDomains) break
-                val line = rawLine.trim()
-                if (line.isEmpty() || line.startsWith("#") || line.startsWith("!") || line.startsWith("[")) continue
-                // Skip cosmetic, procedural, scriptlet, and HTML filter rules
-                if (line.contains("##") || line.contains("#@#") || line.contains("#?#") ||
-                    line.contains("#$#") || line.contains("$$") || line.contains("$@$")
-                ) continue
-
-                // Exception rules (@@||domain^) -> preserve allowlist fixes from filter authors
-                if (line.startsWith("@@||")) {
-                    val rest = line.removePrefix("@@||")
-                    if (rest.contains('$')) continue
-                    val target = rest.substringBefore('^').trimEnd('/')
-                    if (target.contains('/') || target.contains('*') || target.contains(':')) continue
-                    val norm = normalizeValidDomain(target) ?: continue
-                    result.add("@@:$norm")
-                    continue
-                }
-                if (line.startsWith("@@")) continue
-
-                when {
-                    // ABP / uBlock / AdGuard domain-anchored rules: ||host^, ||host^$third-party, ||host/path^
-                    line.startsWith("||") -> {
-                        val afterAnchor = line.removePrefix("||")
-                        val dollarIdx = afterAnchor.indexOf('$')
-                        val patternPart = if (dollarIdx >= 0) afterAnchor.substring(0, dollarIdx) else afterAnchor
-                        val optionsPart = if (dollarIdx >= 0) afterAnchor.substring(dollarIdx + 1) else null
-                        val optMode = analyzeFilterOptions(optionsPart)
-                        if (optMode < 0) continue
-
-                        // Skip wildcard or regex patterns
-                        val cleanedPattern = patternPart.trimEnd('^')
-                        if (cleanedPattern.contains('*') || cleanedPattern.contains('?') || cleanedPattern.startsWith('/')) continue
-
-                        val slashIdx = cleanedPattern.indexOf('/')
-                        if (slashIdx >= 0) {
-                            val hostPart = cleanedPattern.substring(0, slashIdx).substringBefore('^').substringBefore(':')
-                            val pathPart = cleanedPattern.substring(slashIdx).substringBefore('^').lowercase(Locale.ROOT)
-                            // Only store genuine path rules (length >= 4) so we NEVER turn ||site.com/ads into blocking site.com
-                            if (pathPart.length >= 4 && !pathPart.contains('^')) {
-                                val norm = normalizeValidDomain(hostPart) ?: continue
-                                val prefix = if (optMode == 1) "p3:" else "p:"
-                                result.add("$prefix$norm$pathPart")
-                            }
-                            continue
-                        }
-
-                        val hostCandidate = cleanedPattern.substringBefore('^').substringBefore(':')
-                        val norm = normalizeValidDomain(hostCandidate) ?: continue
-                        if (PROTECTED_ROOT_DOMAINS.contains(norm)) continue
-                        if (optMode == 1) {
-                            result.add("3p:$norm")
-                        } else {
-                            result.add(norm)
-                        }
-                    }
-                    // dnsmasq rules: address=/domain/, local=/domain/, server=/domain/
-                    line.startsWith("address=/", ignoreCase = true) -> {
-                        val norm = normalizeValidDomain(line.removePrefix("address=/").substringBefore('/')) ?: continue
-                        if (!PROTECTED_ROOT_DOMAINS.contains(norm)) result.add(norm)
-                    }
-                    line.startsWith("local=/", ignoreCase = true) -> {
-                        val norm = normalizeValidDomain(line.removePrefix("local=/").substringBefore('/')) ?: continue
-                        if (!PROTECTED_ROOT_DOMAINS.contains(norm)) result.add(norm)
-                    }
-                    line.startsWith("server=/", ignoreCase = true) -> {
-                        val norm = normalizeValidDomain(line.removePrefix("server=/").substringBefore('/')) ?: continue
-                        if (!PROTECTED_ROOT_DOMAINS.contains(norm)) result.add(norm)
-                    }
-                    // Hosts file entries: 0.0.0.0 ads.example.com / 127.0.0.1 ads.example.com
-                    line.startsWith("0.0.0.0 ") || line.startsWith("127.0.0.1 ") ||
-                        line.startsWith("0.0.0.0\t") || line.startsWith("127.0.0.1\t") ||
-                        line.startsWith("::1 ") || line.startsWith("::1\t") -> {
-                        val hostToken = line.split(Regex("\\s+")).getOrNull(1)?.substringBefore('#')?.trim()
-                        val norm = normalizeValidDomain(hostToken) ?: continue
-                        if (!PROTECTED_ROOT_DOMAINS.contains(norm)) result.add(norm)
-                    }
-                    // Skip URL-prefix rules (|http://..., http://...) so we never kill the entire domain of a specific URL
-                    line.startsWith("|") || line.startsWith("http://", ignoreCase = true) || line.startsWith("https://", ignoreCase = true) -> {
-                        continue
-                    }
-                    // Wildcard domain entry (*.ads.example.com or .ads.example.com) with no path or unsafe options
-                    (line.startsWith("*.") || line.startsWith(".")) && !line.contains('/') -> {
-                        val dollarIdx = line.indexOf('$')
-                        val patternPart = if (dollarIdx >= 0) line.substring(0, dollarIdx) else line
-                        val optionsPart = if (dollarIdx >= 0) line.substring(dollarIdx + 1) else null
-                        val optMode = analyzeFilterOptions(optionsPart)
-                        if (optMode < 0) continue
-                        val norm = normalizeValidDomain(patternPart.substringBefore('^')) ?: continue
-                        if (PROTECTED_ROOT_DOMAINS.contains(norm)) continue
-                        if (optMode == 1) result.add("3p:$norm") else result.add(norm)
-                    }
-                    // Plain bare domain lists (e.g. OISD, Hagezi plain domains)
-                    else -> {
-                        if (line.contains('$') || line.contains('/') || line.contains('*') || line.contains('^')) continue
-                        val noComment = line.substringBefore(" #").substringBefore(" !").trim()
-                        if (noComment.contains(' ')) continue
-                        val norm = normalizeValidDomain(noComment) ?: continue
-                        if (!PROTECTED_ROOT_DOMAINS.contains(norm)) result.add(norm)
-                    }
-                }
-            }
-            return result
+        fun parseFilterList(rawText: String, maxDomains: Int = 150_000): Set<String> {
+            return AdBlockRuleEngine.parseFilterList(rawText, maxDomains)
         }
 
         private val BLOCKED_PATH_TOKENS = arrayOf(

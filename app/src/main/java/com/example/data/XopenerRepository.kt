@@ -556,6 +556,13 @@ class XopenerRepository(context: Context) {
         return true
     }
 
+    fun getEnabledProviderFiles(): List<File> {
+        return _adBlockProviders.value
+            .filter { it.enabled }
+            .map { File(providersDir, "${it.id}.txt") }
+            .filter { it.exists() }
+    }
+
     fun loadMergedCustomBlockedDomains(): Set<String> {
         val merged = HashSet<String>()
         _adBlockProviders.value.filter { it.enabled }.forEach { provider ->
@@ -957,7 +964,12 @@ class XopenerRepository(context: Context) {
             val derivedName = customName?.trim()?.takeIf { it.isNotEmpty() }
                 ?: uri.host?.removePrefix("www.") ?: "Özel Liste"
             val outFile = File(providersDir, "$id.txt")
-            outFile.writeText(domains.joinToString("\n"), StandardCharsets.UTF_8)
+            outFile.bufferedWriter(StandardCharsets.UTF_8).use { writer ->
+                for (entry in domains) {
+                    writer.write(entry)
+                    writer.newLine()
+                }
+            }
 
             val prev = _adBlockProviders.value.firstOrNull { it.id == id }
             val updatedProvider = AdBlockProvider(
@@ -1947,7 +1959,7 @@ class XopenerRepository(context: Context) {
         private const val KEY_ADBLOCK_ALLOWED_HOSTS = "adblock_allowed_hosts"
         private const val KEY_ADBLOCK_PROVIDERS = "adblock_providers_json"
         private const val KEY_ADBLOCK_FILTER_VERSION = "adblock_filter_parser_version"
-        private const val CURRENT_FILTER_PARSER_VERSION = 2
+        private const val CURRENT_FILTER_PARSER_VERSION = 3
         private const val KEY_TOTAL_BLOCKED = "adblock_total_blocked"
         private const val KEY_HISTORY_JSON = "browsing_history_json"
         private const val KEY_LAST_BOOKMARK_CATALOG_ID = "last_bookmark_catalog_id"
@@ -1968,6 +1980,21 @@ class XopenerRepository(context: Context) {
                 description = "uBlock ana reklam listesi"
             ),
             PresetFilterList(
+                name = "uBlock Quick Fixes",
+                url = "https://ublockorigin.github.io/uAssets/filters/quick-fixes.txt",
+                description = "Hızlı reklam & video düzeltmeleri"
+            ),
+            PresetFilterList(
+                name = "EasyList",
+                url = "https://easylist.to/easylist/easylist.txt",
+                description = "Standart web reklamları"
+            ),
+            PresetFilterList(
+                name = "EasyPrivacy",
+                url = "https://easylist.to/easylist/easyprivacy.txt",
+                description = "İzleyici engelleme"
+            ),
+            PresetFilterList(
                 name = "AdGuard Türkçe",
                 url = "https://github.com/AdguardTeam/AdguardFilters/tree/master/TurkishFilter/sections",
                 description = "Türkçe site filtreleri"
@@ -1978,6 +2005,11 @@ class XopenerRepository(context: Context) {
                 description = "Reklam, izleyici ve pop-up"
             ),
             PresetFilterList(
+                name = "Peter Lowe's AdList",
+                url = "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=0&mimetype=plaintext",
+                description = "Hafif ve hızlı reklam sunucuları"
+            ),
+            PresetFilterList(
                 name = "OISD Small",
                 url = "https://small.oisd.nl/",
                 description = "Hafif genel liste"
@@ -1986,16 +2018,6 @@ class XopenerRepository(context: Context) {
                 name = "StevenBlack Hosts",
                 url = "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
                 description = "Kapsamlı hosts listesi"
-            ),
-            PresetFilterList(
-                name = "EasyList",
-                url = "https://easylist.to/",
-                description = "Standart web reklamları"
-            ),
-            PresetFilterList(
-                name = "EasyPrivacy",
-                url = "https://easylist.to/easylist/easyprivacy.txt",
-                description = "İzleyici engelleme"
             )
         )
     }
