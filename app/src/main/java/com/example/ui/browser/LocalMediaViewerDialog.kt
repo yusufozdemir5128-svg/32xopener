@@ -10,13 +10,15 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
-import android.view.ViewGroup
 import android.widget.Toast
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -41,9 +43,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.RestartAlt
-import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -73,13 +73,11 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.ui.PlayerView
 import android.webkit.CookieManager
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.media3.datasource.DefaultHttpDataSource
@@ -100,7 +98,10 @@ private tailrec fun Context.findHostActivity(): Activity? = when (this) {
 fun LocalMediaViewerOverlay(
     target: LocalViewerTarget,
     onClose: () -> Unit,
-    onOpenUrlInBrowser: (String) -> Unit = {}
+    onOpenUrlInBrowser: (String) -> Unit = {},
+    loadTimestamps: (String) -> List<Long> = { emptyList() },
+    onSaveTimestamp: (String, Long) -> List<Long> = { _, _ -> emptyList() },
+    onDeleteTimestamp: (String, Long) -> List<Long> = { _, _ -> emptyList() }
 ) {
     val isVideoTarget = target is LocalViewerTarget.VideoUri ||
         target is LocalViewerTarget.RemoteVideo ||
@@ -112,6 +113,7 @@ fun LocalMediaViewerOverlay(
         hostActivity?.requestedOrientation ?: ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     }
     var isLandscapeFullscreen by remember(target) { mutableStateOf(false) }
+    var topBarVisible by remember(target) { mutableStateOf(true) }
 
     DisposableEffect(isVideoTarget, isLandscapeFullscreen, hostActivity, hostView) {
         val window = hostActivity?.window
@@ -150,13 +152,7 @@ fun LocalMediaViewerOverlay(
         }
     }
 
-    val playerPaddingModifier = if (isLandscapeFullscreen) {
-        Modifier.fillMaxSize()
-    } else {
-        Modifier
-            .fillMaxSize()
-            .navigationBarsPadding()
-    }
+    val playerPaddingModifier = Modifier.fillMaxSize()
 
     Box(
         modifier = Modifier
@@ -177,25 +173,16 @@ fun LocalMediaViewerOverlay(
                 DisposableEffect(player) {
                     onDispose { player.release() }
                 }
-                AndroidView(
-                    modifier = playerPaddingModifier,
-                    factory = { ctx ->
-                        PlayerView(ctx).apply {
-                            this.player = player
-                            useController = true
-                            keepScreenOn = true
-                            setFullscreenButtonClickListener {
-                                isLandscapeFullscreen = !isLandscapeFullscreen
-                            }
-                            layoutParams = ViewGroup.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT
-                            )
-                        }
-                    },
-                    update = { pv ->
-                        if (pv.player !== player) pv.player = player
-                    }
+                CustomVideoPlayerWithControls(
+                    player = player,
+                    videoKey = target.uri.toString(),
+                    isLandscapeFullscreen = isLandscapeFullscreen,
+                    onToggleFullscreen = { isLandscapeFullscreen = !isLandscapeFullscreen },
+                    onControlsVisibilityChanged = { topBarVisible = it },
+                    loadTimestamps = loadTimestamps,
+                    onSaveTimestamp = onSaveTimestamp,
+                    onDeleteTimestamp = onDeleteTimestamp,
+                    modifier = playerPaddingModifier
                 )
             }
             is LocalViewerTarget.RemoteVideo -> {
@@ -227,25 +214,16 @@ fun LocalMediaViewerOverlay(
                 DisposableEffect(player) {
                     onDispose { player.release() }
                 }
-                AndroidView(
-                    modifier = playerPaddingModifier,
-                    factory = { ctx ->
-                        PlayerView(ctx).apply {
-                            this.player = player
-                            useController = true
-                            keepScreenOn = true
-                            setFullscreenButtonClickListener {
-                                isLandscapeFullscreen = !isLandscapeFullscreen
-                            }
-                            layoutParams = ViewGroup.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT
-                            )
-                        }
-                    },
-                    update = { pv ->
-                        if (pv.player !== player) pv.player = player
-                    }
+                CustomVideoPlayerWithControls(
+                    player = player,
+                    videoKey = target.url,
+                    isLandscapeFullscreen = isLandscapeFullscreen,
+                    onToggleFullscreen = { isLandscapeFullscreen = !isLandscapeFullscreen },
+                    onControlsVisibilityChanged = { topBarVisible = it },
+                    loadTimestamps = loadTimestamps,
+                    onSaveTimestamp = onSaveTimestamp,
+                    onDeleteTimestamp = onDeleteTimestamp,
+                    modifier = playerPaddingModifier
                 )
             }
             is LocalViewerTarget.Media3Offline -> {
@@ -285,22 +263,16 @@ fun LocalMediaViewerOverlay(
                         )
                     }
                 } else {
-                    AndroidView(
-                        modifier = playerPaddingModifier,
-                        factory = { ctx ->
-                            PlayerView(ctx).apply {
-                                this.player = player
-                                useController = true
-                                keepScreenOn = true
-                                setFullscreenButtonClickListener {
-                                    isLandscapeFullscreen = !isLandscapeFullscreen
-                                }
-                                layoutParams = ViewGroup.LayoutParams(
-                                    ViewGroup.LayoutParams.MATCH_PARENT,
-                                    ViewGroup.LayoutParams.MATCH_PARENT
-                                )
-                            }
-                        }
+                    CustomVideoPlayerWithControls(
+                        player = player,
+                        videoKey = "offline:${target.requestId}",
+                        isLandscapeFullscreen = isLandscapeFullscreen,
+                        onToggleFullscreen = { isLandscapeFullscreen = !isLandscapeFullscreen },
+                        onControlsVisibilityChanged = { topBarVisible = it },
+                        loadTimestamps = loadTimestamps,
+                        onSaveTimestamp = onSaveTimestamp,
+                        onDeleteTimestamp = onDeleteTimestamp,
+                        modifier = playerPaddingModifier
                     )
                 }
             }
@@ -522,14 +494,21 @@ fun LocalMediaViewerOverlay(
             }
         }
 
-        // Translucent top bar with title & close button
+        // Translucent top bar — auto-hides and reappears together with ExoPlayer controls for video targets
+        AnimatedVisibility(
+            visible = !isVideoTarget || topBarVisible,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .align(Alignment.TopCenter)
+        ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(Color.Black.copy(alpha = 0.55f))
-                .statusBarsPadding()
-                .padding(horizontal = 8.dp, vertical = 4.dp)
-                .align(Alignment.TopCenter),
+                .then(if (isLandscapeFullscreen) Modifier else Modifier.statusBarsPadding())
+                .padding(horizontal = 8.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -551,28 +530,6 @@ fun LocalMediaViewerOverlay(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
-            if (isVideoTarget) {
-                IconButton(
-                    onClick = { isLandscapeFullscreen = !isLandscapeFullscreen },
-                    modifier = Modifier.testTag("viewer_rotate_fullscreen_button")
-                ) {
-                    Icon(
-                        imageVector = if (isLandscapeFullscreen) {
-                            Icons.Rounded.FullscreenExit
-                        } else {
-                            Icons.Rounded.ScreenRotation
-                        },
-                        contentDescription = stringResource(
-                            if (isLandscapeFullscreen) {
-                                R.string.viewer_exit_fullscreen
-                            } else {
-                                R.string.viewer_rotate_fullscreen
-                            }
-                        ),
-                        tint = Color.White
-                    )
-                }
-            }
             if (target is LocalViewerTarget.RemoteVideo) {
                 IconButton(
                     onClick = {
@@ -625,6 +582,7 @@ fun LocalMediaViewerOverlay(
                     )
                 }
             }
+        }
         }
     }
 }

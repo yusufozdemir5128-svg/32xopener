@@ -2027,18 +2027,21 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun openRandomUnwatchedVideo() {
+        val allVideos = _videoPlayerItems.value
+        if (allVideos.isEmpty()) return
         val watched = _videoPlayerWatchedKeys.value
-        val unwatched = _videoPlayerItems.value.filter { it.key !in watched }
-        if (unwatched.isEmpty()) {
-            _events.tryEmit(
-                BrowserUiEvent.ShowMessage(
-                    getApplication<Application>().getString(R.string.video_player_all_watched_toast)
-                )
-            )
-            return
+        val unwatched = allVideos.filter { it.key !in watched }
+        val pool = if (unwatched.isEmpty()) {
+            val folderUri = repository.videoPlayerFolderUri.value
+            if (folderUri != null) {
+                repository.resetWatchedVideos(folderUri)
+            }
+            _videoPlayerWatchedKeys.value = emptySet()
+            allVideos
+        } else {
+            unwatched
         }
-        val picked = unwatched.random()
-        openGalleryVideo(picked)
+        openGalleryVideo(pool.random())
     }
 
     fun resetVideoPlayerWatchedDots() {
@@ -2051,6 +2054,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             )
         )
     }
+
+    fun getVideoTimestamps(videoKey: String): List<Long> =
+        repository.getVideoTimestamps(videoKey)
+
+    fun addVideoTimestamp(videoKey: String, positionMs: Long): List<Long> =
+        repository.addVideoTimestamp(videoKey, positionMs)
+
+    fun removeVideoTimestamp(videoKey: String, positionMs: Long): List<Long> =
+        repository.removeVideoTimestamp(videoKey, positionMs)
 
     private fun extractTreeFolderName(treeUri: Uri): String {
         val raw = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull().orEmpty()

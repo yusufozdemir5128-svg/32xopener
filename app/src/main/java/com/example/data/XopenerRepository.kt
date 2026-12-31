@@ -298,6 +298,56 @@ class XopenerRepository(context: Context) {
         prefs.edit().remove(key).apply()
     }
 
+    // ---------- VIDEO TIMESTAMP BOOKMARKS ----------
+    private fun readVideoTimestampsMap(): JSONObject {
+        val raw = prefs.getString(KEY_VIDEO_TIMESTAMPS_JSON, null)
+        if (raw.isNullOrBlank()) return JSONObject()
+        return runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+    }
+
+    fun getVideoTimestamps(videoKey: String): List<Long> {
+        val cleanKey = videoKey.trim()
+        if (cleanKey.isEmpty()) return emptyList()
+        val arr = readVideoTimestampsMap().optJSONArray(cleanKey) ?: return emptyList()
+        val result = ArrayList<Long>(arr.length())
+        for (i in 0 until arr.length()) {
+            val ms = arr.optLong(i, -1L)
+            if (ms >= 0L) result.add(ms)
+        }
+        return result.sorted()
+    }
+
+    fun addVideoTimestamp(videoKey: String, positionMs: Long): List<Long> {
+        val cleanKey = videoKey.trim()
+        val clampedMs = positionMs.coerceAtLeast(0L)
+        if (cleanKey.isEmpty()) return emptyList()
+        val root = readVideoTimestampsMap()
+        val existing = getVideoTimestamps(cleanKey).toMutableList()
+        // Avoid near-duplicate entries within 1 second
+        if (existing.none { kotlin.math.abs(it - clampedMs) < 1000L }) {
+            existing.add(clampedMs)
+            existing.sort()
+        }
+        val arr = JSONArray().apply { existing.forEach { put(it) } }
+        root.put(cleanKey, arr)
+        prefs.edit().putString(KEY_VIDEO_TIMESTAMPS_JSON, root.toString()).apply()
+        return existing
+    }
+
+    fun removeVideoTimestamp(videoKey: String, positionMs: Long): List<Long> {
+        val cleanKey = videoKey.trim()
+        if (cleanKey.isEmpty()) return emptyList()
+        val root = readVideoTimestampsMap()
+        val updated = getVideoTimestamps(cleanKey).filterNot { it == positionMs }.sorted()
+        if (updated.isEmpty()) {
+            root.remove(cleanKey)
+        } else {
+            root.put(cleanKey, JSONArray().apply { updated.forEach { put(it) } })
+        }
+        prefs.edit().putString(KEY_VIDEO_TIMESTAMPS_JSON, root.toString()).apply()
+        return updated
+    }
+
     fun getLastBookmarkCatalogId(): String? {
         return prefs.getString(KEY_LAST_BOOKMARK_CATALOG_ID, null)?.takeIf { it.isNotBlank() }
     }
@@ -1527,12 +1577,17 @@ class XopenerRepository(context: Context) {
             put("plainText", getCurrentPlainText())
         }
 
+        val videoTimestampsObj = readVideoTimestampsMap()
+
         return JSONObject().apply {
             put("general", general)
             put("adBlock", adBlockObj)
             put("sitePermissions", sitePermsObj)
             put("siteVpnModes", siteVpnObj)
             put("watchedVideos", watchedVideosObj)
+            if (videoTimestampsObj.length() > 0) {
+                put("videoTimestamps", videoTimestampsObj)
+            }
             if (_rememberSession.value && !_hideAllMode.value) {
                 prefs.getString(KEY_SAVED_SESSION_JSON, null)?.takeIf { it.isNotBlank() }?.let {
                     put("savedSessionJson", it)
@@ -1807,6 +1862,25 @@ class XopenerRepository(context: Context) {
             }
         }
 
+        root.optJSONObject("videoTimestamps")?.let { vt ->
+            val cleaned = JSONObject()
+            val keys = vt.keys()
+            while (keys.hasNext()) {
+                val videoKey = keys.next().trim()
+                if (videoKey.isEmpty()) continue
+                val arr = vt.optJSONArray(videoKey) ?: continue
+                val values = mutableSetOf<Long>()
+                for (i in 0 until arr.length()) {
+                    val ms = arr.optLong(i, -1L)
+                    if (ms >= 0L) values.add(ms)
+                }
+                if (values.isNotEmpty()) {
+                    cleaned.put(videoKey, JSONArray().apply { values.sorted().forEach { put(it) } })
+                }
+            }
+            editor.putString(KEY_VIDEO_TIMESTAMPS_JSON, cleaned.toString())
+        }
+
         val restoredSessionJson = root.optString("savedSessionJson", "").trim()
         if (restoredSessionJson.isNotEmpty() && _rememberSession.value && !_hideAllMode.value) {
             editor.putString(KEY_SAVED_SESSION_JSON, restoredSessionJson)
@@ -1864,6 +1938,7 @@ class XopenerRepository(context: Context) {
         private const val KEY_VIDEO_PLAYER_FOLDER_URI = "video_player_folder_uri"
         private const val KEY_VIDEO_PLAYER_FOLDER_NAME = "video_player_folder_name"
         private const val KEY_WATCHED_VIDEOS_PREFIX = "watched_videos_"
+        private const val KEY_VIDEO_TIMESTAMPS_JSON = "video_timestamps_json"
         private const val KEY_SAVED_SESSION_JSON = "saved_session_json"
         private const val KEY_ADBLOCK_ENABLED = "adblock_enabled"
         private const val KEY_ADBLOCK_COSMETIC = "adblock_cosmetic"

@@ -1360,7 +1360,10 @@ fun BrowserScreen(
                 viewModel.dismissLocalViewer()
                 viewModel.closeVideoPlayerTab()
                 viewModel.openNewTab(url, makeActive = true)
-            }
+            },
+            loadTimestamps = { key -> viewModel.getVideoTimestamps(key) },
+            onSaveTimestamp = { key, posMs -> viewModel.addVideoTimestamp(key, posMs) },
+            onDeleteTimestamp = { key, posMs -> viewModel.removeVideoTimestamp(key, posMs) }
         )
     }
 

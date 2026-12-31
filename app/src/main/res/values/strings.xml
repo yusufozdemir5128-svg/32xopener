@@ -169,8 +169,7 @@
     <string name="video_player_random_short">Rastgele</string>
     <string name="video_player_reset_dots">Sıfırla</string>
     <string name="video_player_reset_dots_toast">İzlenme işaretleri sıfırlandı</string>
-    <string name="video_player_all_watched_toast">Tüm videolar izlendi</string>
-    <string name="video_player_count_format">%1$d video · %2$d izlenmedi</string>
+    <string name="video_player_count_format">%1$d video</string>
     <string name="video_player_empty_folder_title">Klasör seçilmedi</string>
     <string name="video_player_empty_folder_desc">Videoları görmek için bir klasör seçin.</string>
     <string name="video_player_no_videos_title">Video bulunamadı</string>
@@ -180,8 +179,17 @@
     <!-- Görüntüleyici -->
     <string name="viewer_close">Kapat</string>
     <string name="viewer_reset_zoom">Sıfırla</string>
-    <string name="viewer_rotate_fullscreen">Yan çevir ve tam ekran</string>
+    <string name="viewer_play">Oynat</string>
+    <string name="viewer_pause">Duraklat</string>
+    <string name="viewer_fullscreen">Tam ekran</string>
     <string name="viewer_exit_fullscreen">Tam ekrandan çık</string>
+    <string name="viewer_settings">Ayarlar</string>
+    <string name="viewer_speed_title">Oynatma hızı</string>
+    <string name="viewer_save_timestamp">Anı kaydet</string>
+    <string name="viewer_timestamp_saved">Kaydedildi: %1$s</string>
+    <string name="viewer_timestamps_list">Kayıtlı anlar</string>
+    <string name="viewer_timestamps_empty">Henüz kaydedilmiş saniye yok</string>
+    <string name="viewer_delete_timestamp">Sil</string>
     <string name="viewer_unsupported_file">Desteklenmeyen dosya türü</string>
 
     <!-- OAuth Popup -->
