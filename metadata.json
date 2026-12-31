@@ -1,6 +1,6 @@
 {
-  "name": "Xopener",
-  "description": "Hızlı reklam engelleyicili, koyu modlu ve Xopener.html ile ortak .txt yer imi senkronizasyonlu Android tarayıcı",
+  "name": "",
+  "description": "",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

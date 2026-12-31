@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "Xopener"
+rootProject.name = "My Application"
 
 include(":app")

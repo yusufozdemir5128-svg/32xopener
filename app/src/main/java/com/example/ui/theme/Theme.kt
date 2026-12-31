@@ -1,86 +1,52 @@
 package com.example.ui.theme
 
-import androidx.compose.foundation.shape.RoundedCornerShape
+import android.os.Build
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.LocalContext
 
-private val XopenerDarkColorScheme = darkColorScheme(
-    primary = XopenerViolet,
-    onPrimary = Color(0xFF140824),
-    primaryContainer = XopenerVioletContainer,
-    onPrimaryContainer = XopenerViolet,
-    secondary = XopenerTeal,
-    onSecondary = Color(0xFF00201D),
-    secondaryContainer = XopenerTealContainer,
-    onSecondaryContainer = XopenerTeal,
-    tertiary = XopenerAmber,
-    onTertiary = Color(0xFF281700),
-    tertiaryContainer = XopenerAmberContainer,
-    onTertiaryContainer = XopenerAmber,
-    background = ObsidianBg,
-    onBackground = TextPrimaryDark,
-    surface = SurfaceDark,
-    onSurface = TextPrimaryDark,
-    surfaceVariant = SurfaceContainerDark,
-    onSurfaceVariant = TextSecondaryDark,
-    surfaceContainerLowest = ObsidianBg,
-    surfaceContainerLow = SurfaceDark,
-    surfaceContainer = SurfaceContainerDark,
-    surfaceContainerHigh = SurfaceContainerHighDark,
-    surfaceContainerHighest = Color(0xFF2E2E3E),
-    outline = OutlineDark,
-    outlineVariant = OutlineSubtleDark,
-    error = XopenerDanger,
-    onError = Color(0xFF2C0003),
-    errorContainer = XopenerDangerContainer,
-    onErrorContainer = XopenerDanger
-)
+private val DarkColorScheme =
+  darkColorScheme(primary = Purple80, secondary = PurpleGrey80, tertiary = Pink80)
 
-private val XopenerLightColorScheme = lightColorScheme(
-    primary = LightViolet,
+private val LightColorScheme =
+  lightColorScheme(
+    primary = Purple40,
+    secondary = PurpleGrey40,
+    tertiary = Pink40,
+
+    /* Other default colors to override
+    background = Color(0xFFFFFBFE),
+    surface = Color(0xFFFFFBFE),
     onPrimary = Color.White,
-    primaryContainer = Color(0xFFEDE2FF),
-    onPrimaryContainer = Color(0xFF24005A),
-    secondary = LightTeal,
     onSecondary = Color.White,
-    secondaryContainer = Color(0xFFCDEEEB),
-    onSecondaryContainer = Color(0xFF00201F),
-    tertiary = Color(0xFFD97706),
     onTertiary = Color.White,
-    background = LightBg,
-    onBackground = LightTextPrimary,
-    surface = LightSurface,
-    onSurface = LightTextPrimary,
-    surfaceVariant = LightContainer,
-    onSurfaceVariant = LightTextSecondary,
-    outline = LightOutline,
-    outlineVariant = Color(0xFFE2E5EC),
-    error = Color(0xFFE11D48),
-    onError = Color.White
-)
-
-private val XopenerShapes = Shapes(
-    small = RoundedCornerShape(10.dp),
-    medium = RoundedCornerShape(14.dp),
-    large = RoundedCornerShape(20.dp),
-    extraLarge = RoundedCornerShape(26.dp)
-)
+    onBackground = Color(0xFF1C1B1F),
+    onSurface = Color(0xFF1C1B1F),
+    */
+  )
 
 @Composable
-fun XopenerTheme(
-    darkTheme: Boolean = true,
-    content: @Composable () -> Unit
+fun MyApplicationTheme(
+  darkTheme: Boolean = isSystemInDarkTheme(),
+  // Dynamic color is available on Android 12+
+  dynamicColor: Boolean = true,
+  content: @Composable () -> Unit,
 ) {
-    val colorScheme = if (darkTheme) XopenerDarkColorScheme else XopenerLightColorScheme
-    MaterialTheme(
-        colorScheme = colorScheme,
-        typography = XopenerTypography,
-        shapes = XopenerShapes,
-        content = content
-    )
+  val colorScheme =
+    when {
+      dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+        val context = LocalContext.current
+        if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
+      }
+
+      darkTheme -> DarkColorScheme
+      else -> LightColorScheme
+    }
+
+  MaterialTheme(colorScheme = colorScheme, typography = Typography, content = content)
 }
