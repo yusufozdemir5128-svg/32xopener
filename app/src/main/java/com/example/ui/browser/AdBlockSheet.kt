@@ -18,6 +18,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -31,6 +32,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -38,10 +40,21 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.example.R
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.material.icons.rounded.VpnKey
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import com.example.data.AdBlockSettings
 import com.example.data.AdBlockStats
+import com.example.data.SiteVpnMode
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -49,11 +62,15 @@ fun AdBlockSheet(
     settings: AdBlockSettings,
     stats: AdBlockStats,
     currentHost: String?,
+    siteVpnMode: SiteVpnMode = SiteVpnMode.AUTO,
+    hideVpn: Boolean = false,
+    onSetSiteVpnMode: (SiteVpnMode) -> Unit = {},
     onDismiss: () -> Unit,
     onToggleEnabled: (Boolean) -> Unit,
     onToggleCosmetic: (Boolean) -> Unit,
     onTogglePopup: (Boolean) -> Unit,
     onToggleSiteWhitelist: () -> Unit,
+    onToggleAllowedResourceHost: (String) -> Unit = {},
     onResetStats: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -174,6 +191,66 @@ fun AdBlockSheet(
                         )
                     }
                 }
+
+                if (!hideVpn) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.VpnKey,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = stringResource(R.string.site_vpn_label),
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                SiteVpnOptionPill(
+                                    label = stringResource(R.string.site_vpn_auto),
+                                    selected = siteVpnMode == SiteVpnMode.AUTO,
+                                    activeColor = MaterialTheme.colorScheme.primary,
+                                    onClick = { onSetSiteVpnMode(SiteVpnMode.AUTO) },
+                                    testTag = "site_vpn_auto_button",
+                                    modifier = Modifier.weight(1f)
+                                )
+                                SiteVpnOptionPill(
+                                    label = stringResource(R.string.site_vpn_on),
+                                    selected = siteVpnMode == SiteVpnMode.ON,
+                                    activeColor = Color(0xFF22C55E),
+                                    onClick = { onSetSiteVpnMode(SiteVpnMode.ON) },
+                                    testTag = "site_vpn_on_button",
+                                    modifier = Modifier.weight(1f)
+                                )
+                                SiteVpnOptionPill(
+                                    label = stringResource(R.string.site_vpn_off),
+                                    selected = siteVpnMode == SiteVpnMode.OFF,
+                                    activeColor = MaterialTheme.colorScheme.error,
+                                    onClick = { onSetSiteVpnMode(SiteVpnMode.OFF) },
+                                    testTag = "site_vpn_off_button",
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        }
+                    }
+                }
             }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -225,27 +302,71 @@ fun AdBlockSheet(
                     }
                 }
 
-                if (stats.recentBlockedHosts.isEmpty()) {
+                val displayedHosts = (stats.recentBlockedHosts + settings.allowedResourceHosts.sorted())
+                    .distinctBy { it.lowercase().removePrefix("www.").trimEnd('.') }
+                    .take(24)
+
+                if (displayedHosts.isEmpty()) {
                     Text(
                         text = stringResource(R.string.ad_block_no_blocked),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 } else {
+                    val allowDesc = stringResource(R.string.ad_block_allow_host_desc)
+                    val reblockDesc = stringResource(R.string.ad_block_reblock_host_desc)
+                    val allowedGreen = Color(0xFF22C55E)
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        stats.recentBlockedHosts.take(12).forEach { host ->
-                            Text(
-                                text = host,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.error,
+                        displayedHosts.forEach { host ->
+                            val normHost = host.lowercase().removePrefix("www.").trimEnd('.')
+                            val isAllowed = settings.allowedResourceHosts.any { allowed ->
+                                normHost == allowed || normHost.endsWith(".$allowed")
+                            }
+                            val bgColor = if (isAllowed) {
+                                allowedGreen.copy(alpha = 0.16f)
+                            } else {
+                                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f)
+                            }
+                            val fgColor = if (isAllowed) allowedGreen else MaterialTheme.colorScheme.error
+                            val borderColor = if (isAllowed) {
+                                allowedGreen.copy(alpha = 0.55f)
+                            } else {
+                                MaterialTheme.colorScheme.error.copy(alpha = 0.35f)
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 modifier = Modifier
+                                    .minimumInteractiveComponentSize()
                                     .clip(RoundedCornerShape(8.dp))
-                                    .background(MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f))
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
-                            )
+                                    .background(bgColor)
+                                    .border(0.75.dp, borderColor, RoundedCornerShape(8.dp))
+                                    .clickable { onToggleAllowedResourceHost(normHost) }
+                                    .semantics {
+                                        contentDescription = if (isAllowed) "$host - $reblockDesc" else "$host - $allowDesc"
+                                    }
+                                    .testTag("adblock_recent_host_$normHost")
+                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (isAllowed) Icons.Rounded.CheckCircle else Icons.Rounded.Block,
+                                    contentDescription = null,
+                                    tint = fgColor,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = host,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = if (isAllowed) FontWeight.SemiBold else FontWeight.Medium
+                                    ),
+                                    color = fgColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                     }
                 }
@@ -319,5 +440,48 @@ private fun ToggleRow(
             onCheckedChange = onCheckedChange,
             modifier = Modifier.testTag(testTag)
         )
+    }
+}
+
+@Composable
+private fun SiteVpnOptionPill(
+    label: String,
+    selected: Boolean,
+    activeColor: Color,
+    onClick: () -> Unit,
+    testTag: String,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .height(48.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .clickable { onClick() }
+            .testTag(testTag),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            shape = RoundedCornerShape(10.dp),
+            color = if (selected) activeColor.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surfaceContainer,
+            border = BorderStroke(
+                width = if (selected) 1.2.dp else 0.75.dp,
+                color = if (selected) activeColor.copy(alpha = 0.9f) else MaterialTheme.colorScheme.outlineVariant
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(36.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                    ),
+                    color = if (selected) activeColor else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
     }
 }

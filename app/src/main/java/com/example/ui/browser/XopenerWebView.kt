@@ -10,6 +10,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.Message
+import android.util.Log
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.webkit.CookieManager
@@ -157,7 +158,8 @@ class XopenerAudioBridge(
 
 class XopenerFullscreenBridge(
     private val webView: WebView,
-    private val onOrientationHint: (mode: String, active: Boolean) -> Unit
+    private val onOrientationHint: (mode: String, active: Boolean) -> Unit,
+    private val onPseudoFullscreen: (active: Boolean, mode: String) -> Unit
 ) {
     @JavascriptInterface
     fun setOrientation(mode: String, active: Boolean) {
@@ -168,6 +170,18 @@ class XopenerFullscreenBridge(
         }
         webView.post {
             onOrientationHint(normalized, active)
+        }
+    }
+
+    @JavascriptInterface
+    fun setPseudoFullscreen(active: Boolean, mode: String) {
+        val normalized = when (mode.lowercase(Locale.ROOT)) {
+            "landscape" -> "landscape"
+            "portrait" -> "portrait"
+            else -> "auto"
+        }
+        webView.post {
+            onPseudoFullscreen(active, normalized)
         }
     }
 }
@@ -185,6 +199,33 @@ class XopenerDownloadBridge(
                 fileName = fileName.takeIf { it.isNotBlank() },
                 mimeType = mimeType.takeIf { it.isNotBlank() }
             )
+        }
+    }
+
+    @JavascriptInterface
+    fun requestHttpDownload(rawUrl: String, suggestedName: String) {
+        val trimmed = rawUrl.trim()
+        val lower = trimmed.lowercase(Locale.ROOT)
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) return
+        webView.post {
+            val safeName = suggestedName.trim().takeIf { it.isNotBlank() }
+            val ua = runCatching { webView.settings.userAgentString }.getOrNull()
+            val referer = webView.url
+            viewModel.requestDirectDownload(
+                url = trimmed,
+                userAgent = ua,
+                suggestedTitle = safeName,
+                referer = referer
+            )
+        }
+    }
+
+    @JavascriptInterface
+    fun onDownloadError(message: String) {
+        val clean = message.trim().take(160)
+        if (clean.isEmpty()) return
+        webView.post {
+            viewModel.showMessage(clean)
         }
     }
 }
@@ -232,6 +273,7 @@ fun createConfiguredWebView(
     onEnterFullscreen: (android.view.View, WebChromeClient.CustomViewCallback) -> Unit = { _, _ -> },
     onExitFullscreen: () -> Unit = {},
     onOrientationHint: (mode: String, active: Boolean) -> Unit = { _, _ -> },
+    onPseudoFullscreen: (active: Boolean, mode: String) -> Unit = { _, _ -> },
     savedState: android.os.Bundle? = null
 ): WebView {
     val webView = WebView(context)
@@ -291,7 +333,10 @@ fun createConfiguredWebView(
         // Minimal non-privileged boolean callback for the tab audio-playing indicator
         webView.addJavascriptInterface(XopenerAudioBridge(webView, viewModel, tab.id), "XopenerAudio")
         // Minimal non-privileged callback for video fullscreen / landscape orientation hints (including cross-origin iframes)
-        webView.addJavascriptInterface(XopenerFullscreenBridge(webView, onOrientationHint), "XopenerFullscreen")
+        webView.addJavascriptInterface(
+            XopenerFullscreenBridge(webView, onOrientationHint, onPseudoFullscreen),
+            "XopenerFullscreen"
+        )
         // Minimal non-privileged bridge so blob: / data: downloads work reliably on modern web apps
         webView.addJavascriptInterface(XopenerDownloadBridge(webView, viewModel), "XopenerDownload")
         // Minimal non-privileged bridge for IDM-style video element / resource sniffing
@@ -371,9 +416,14 @@ fun createConfiguredWebView(
                 }
                 if (path.startsWith("/local/")) {
                     val localStream = viewModel.openLocalHtmlStream(path)
+                    val mimeType = if (path.lowercase(Locale.ROOT).endsWith(".svg")) {
+                        "image/svg+xml"
+                    } else {
+                        "text/html"
+                    }
                     return if (localStream != null) {
                         WebResourceResponse(
-                            "text/html",
+                            mimeType,
                             "UTF-8",
                             200,
                             "OK",
@@ -621,7 +671,17 @@ fun createConfiguredWebView(
                 runCatching { Uri.parse(it).host?.lowercase(Locale.ROOT)?.removePrefix("www.") }.getOrNull()
             }
 
-            if (!isUserGesture && viewModel.adBlocker.settings.popupBlockEnabled) {
+            val isXopenerPage = tab.isHome || view?.url?.startsWith(XOPENER_ORIGIN) == true
+            val blockAutoNewTabs = viewModel.blockAutoNewTabs.value && !isXopenerPage
+            val popupTargetHostPreview = targetUrl?.let {
+                runCatching { Uri.parse(it).host?.lowercase(Locale.ROOT)?.removePrefix("www.") }.getOrNull()
+            }
+            val isOAuthPreview = popupTargetHostPreview != null && viewModel.adBlocker.isOAuthHost(popupTargetHostPreview)
+            val isDownloadPreview = !targetUrl.isNullOrBlank() && viewModel.adBlocker.looksLikeDownloadUrl(targetUrl)
+
+            if (!isUserGesture && !isOAuthPreview && !isDownloadPreview &&
+                (blockAutoNewTabs || viewModel.adBlocker.settings.popupBlockEnabled)
+            ) {
                 if (!targetUrl.isNullOrBlank()) {
                     viewModel.onPopupBlocked(tab.id, targetUrl)
                 }
@@ -629,7 +689,7 @@ fun createConfiguredWebView(
             }
 
             if (!targetUrl.isNullOrBlank() && isRealAnchorTap) {
-                if (viewModel.adBlocker.shouldBlockPopup(targetUrl, pageHost, isFromJsWindowOpen = false)) {
+                if (!isDownloadPreview && viewModel.adBlocker.shouldBlockPopup(targetUrl, pageHost, isFromJsWindowOpen = false)) {
                     viewModel.onPopupBlocked(tab.id, targetUrl)
                     return false
                 }
@@ -669,34 +729,49 @@ fun createConfiguredWebView(
             }
 
             // JS window.open() inspector: preserves OAuth popups (navigated via real popup),
-            // forwards direct downloads, and blocks ad pop-unders.
+            // forwards http/blob/data downloads, promotes download landing pages, and blocks ad pop-unders.
             val tempWebView = WebView(context)
+            var tempReleased = false
+            var tempDownloadTriggered = false
+            val cleanupHandler = Handler(Looper.getMainLooper())
+            val releaseTemp: () -> Unit = {
+                if (!tempReleased) {
+                    tempReleased = true
+                    cleanupHandler.removeCallbacksAndMessages(null)
+                    viewModel.dismissPopupWebView(tempWebView)
+                    runCatching { tempWebView.destroy() }
+                }
+            }
+            cleanupHandler.postDelayed({ releaseTemp() }, 25_000L)
+
             tempWebView.settings.javaScriptEnabled = true
             tempWebView.settings.domStorageEnabled = true
+            tempWebView.settings.databaseEnabled = true
+            tempWebView.settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            tempWebView.settings.allowFileAccess = false
+            tempWebView.settings.allowContentAccess = false
             tempWebView.settings.userAgentString = defaultUserAgent
+            tempWebView.addJavascriptInterface(XopenerDownloadBridge(tempWebView, viewModel), "XopenerDownload")
             runCatching {
                 CookieManager.getInstance().setAcceptCookie(true)
                 CookieManager.getInstance().setAcceptThirdPartyCookies(tempWebView, true)
             }
             tempWebView.setDownloadListener { dlUrl, ua, cd, mime, _ ->
-                if (dlUrl.startsWith("http://", ignoreCase = true) ||
-                    dlUrl.startsWith("https://", ignoreCase = true)
-                ) {
-                    viewModel.requestDirectDownload(
-                        url = dlUrl,
-                        userAgent = ua,
-                        contentDisposition = cd,
-                        mimeType = mime,
-                        referer = view?.url
-                    )
-                }
-                viewModel.dismissPopupWebView(tempWebView)
-                tempWebView.destroy()
+                tempDownloadTriggered = true
+                handleWebViewDownload(
+                    webView = tempWebView,
+                    viewModel = viewModel,
+                    url = dlUrl,
+                    userAgent = ua,
+                    contentDisposition = cd,
+                    mimetype = mime,
+                    referer = view?.url
+                )
+                releaseTemp()
             }
             tempWebView.webChromeClient = object : WebChromeClient() {
                 override fun onCloseWindow(window: WebView?) {
-                    viewModel.dismissPopupWebView(window)
-                    runCatching { window?.destroy() }
+                    releaseTemp()
                 }
             }
             tempWebView.webViewClient = object : WebViewClient() {
@@ -704,22 +779,45 @@ fun createConfiguredWebView(
                     temp: WebView?,
                     req: WebResourceRequest?
                 ): Boolean {
-                    val dest = req?.url?.toString().orEmpty()
-                    val destHost = req?.url?.host?.lowercase(Locale.ROOT)?.removePrefix("www.")
+                    val reqUri = req?.url ?: return false
+                    val dest = reqUri.toString()
+                    val destScheme = reqUri.scheme?.lowercase(Locale.ROOT).orEmpty()
+                    if (destScheme == "data") {
+                        tempDownloadTriggered = true
+                        viewModel.requestDataUrlDownload(dataUrl = dest)
+                        releaseTemp()
+                        return true
+                    }
+                    if (destScheme == "blob") {
+                        tempDownloadTriggered = true
+                        forwardBlobUrlToBridge(temp ?: tempWebView, dest, "", "download")
+                        cleanupHandler.postDelayed({ releaseTemp() }, 3_000L)
+                        return true
+                    }
+                    val destHost = reqUri.host?.lowercase(Locale.ROOT)?.removePrefix("www.")
                     if (destHost != null && viewModel.adBlocker.isOAuthHost(destHost)) {
                         // Promote to a visible modal popup so window.opener.postMessage() completes!
                         temp?.let { viewModel.showPopupWebView(it) }
                         return false
                     }
-                    if (viewModel.adBlocker.shouldBlockPopup(dest, pageHost, isFromJsWindowOpen = !isRealAnchorTap)) {
+                    val destLooksLikeDl = viewModel.adBlocker.looksLikeDownloadUrl(dest)
+                    val isCrossSiteAutoPopup = !isRealAnchorTap &&
+                        pageHost != null &&
+                        destHost != null &&
+                        destHost != pageHost &&
+                        !destHost.endsWith(".$pageHost") &&
+                        !pageHost.endsWith(".$destHost")
+                    if (!destLooksLikeDl &&
+                        (viewModel.adBlocker.shouldBlockPopup(dest, pageHost, isFromJsWindowOpen = !isRealAnchorTap) ||
+                            (blockAutoNewTabs && isCrossSiteAutoPopup))
+                    ) {
                         viewModel.onPopupBlocked(tab.id, dest)
-                        viewModel.dismissPopupWebView(temp)
-                        temp?.destroy()
+                        releaseTemp()
                         return true
                     }
-                    if (dest.startsWith("http://") || dest.startsWith("https://")) {
-                        if (viewModel.adBlocker.looksLikeDownloadUrl(dest)) {
-                            // Let tempWebView load briefly so DownloadListener receives real headers/filename
+                    if (destScheme == "http" || destScheme == "https") {
+                        if (destLooksLikeDl) {
+                            // Let tempWebView load so DownloadListener receives real headers/filename
                             return false
                         }
                         viewModel.openNewTab(
@@ -729,16 +827,34 @@ fun createConfiguredWebView(
                             openedByWebPage = !tab.isHome
                         )
                     }
-                    viewModel.dismissPopupWebView(temp)
-                    temp?.destroy()
+                    releaseTemp()
                     return true
                 }
 
                 override fun onPageFinished(temp: WebView?, url: String?) {
                     super.onPageFinished(temp, url)
+                    temp?.evaluateJavascript(AdBlockerEngine.DOWNLOAD_COMPAT_JS, null)
                     val h = url?.let { runCatching { Uri.parse(it).host?.lowercase(Locale.ROOT) }.getOrNull() }
                     if (h != null && viewModel.adBlocker.isOAuthHost(h)) {
                         runCatching { CookieManager.getInstance().flush() }
+                        return
+                    }
+                    // If a download URL actually rendered an HTML countdown/button page instead of a file,
+                    // open it in a real tab so the user can interact with the site's download button.
+                    if (!tempDownloadTriggered && !url.isNullOrBlank() &&
+                        (url.startsWith("http://") || url.startsWith("https://"))
+                    ) {
+                        cleanupHandler.postDelayed({
+                            if (!tempReleased && !tempDownloadTriggered) {
+                                viewModel.openNewTab(
+                                    rawUrl = url,
+                                    makeActive = true,
+                                    parentTabId = if (tab.isHome) null else tab.id,
+                                    openedByWebPage = !tab.isHome
+                                )
+                                releaseTemp()
+                            }
+                        }, 1_200L)
                     }
                 }
             }
@@ -983,6 +1099,21 @@ fun createConfiguredWebView(
         }
 
         var lastHoverJsMs = 0L
+        var lastHoverLogMs = 0L
+        var lastDragLogMs = 0L
+        var pendingHoverNx = -1f
+        var pendingHoverNy = -1f
+        val hoverHandler = Handler(Looper.getMainLooper())
+        val trailingHoverRunnable = Runnable {
+            if (pendingHoverNx >= 0f && pendingHoverNy >= 0f && webView.width > 0 && webView.height > 0) {
+                lastHoverJsMs = android.os.SystemClock.elapsedRealtime()
+                webView.evaluateJavascript(
+                    "window.__xopNativeHover && window.__xopNativeHover($pendingHoverNx, $pendingHoverNy, true);",
+                    null
+                )
+            }
+        }
+
         webView.setOnGenericMotionListener { view, event ->
             val wv = view as? WebView ?: return@setOnGenericMotionListener false
             val isMouse = event.isFromSource(InputDevice.SOURCE_MOUSE) ||
@@ -995,43 +1126,68 @@ fun createConfiguredWebView(
                 MotionEvent.ACTION_HOVER_ENTER -> {
                     lastMouseX = event.x
                     lastMouseY = event.y
-                    if (!wv.hasFocus()) {
-                        wv.requestFocus()
+                    val nowLog = android.os.SystemClock.elapsedRealtime()
+                    if (event.actionMasked == MotionEvent.ACTION_HOVER_ENTER || nowLog - lastHoverLogMs >= 250L) {
+                        lastHoverLogMs = nowLog
+                        Log.d(
+                            "XopenerMouse",
+                            "hover action=${MotionEvent.actionToString(event.actionMasked)} x=${event.x.toInt()} y=${event.y.toInt()} btn=${event.buttonState}"
+                        )
                     }
-                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.N) {
-                        runCatching {
-                            if (wv.pointerIcon == null) {
-                                wv.pointerIcon = android.view.PointerIcon.getSystemIcon(
-                                    context,
-                                    android.view.PointerIcon.TYPE_ARROW
+                    if (wv.width > 0 && wv.height > 0) {
+                        val nx = (event.x / wv.width.toFloat()).coerceIn(0f, 1f)
+                        val ny = (event.y / wv.height.toFloat()).coerceIn(0f, 1f)
+                        pendingHoverNx = nx
+                        pendingHoverNy = ny
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        if (event.buttonState == 0) {
+                            if (now - lastHoverJsMs >= 35L) {
+                                lastHoverJsMs = now
+                                hoverHandler.removeCallbacks(trailingHoverRunnable)
+                                wv.evaluateJavascript(
+                                    "window.__xopNativeHover && window.__xopNativeHover($nx, $ny, false);",
+                                    null
                                 )
+                            } else {
+                                // Ensure the final resting mouse position is always delivered to JS
+                                hoverHandler.removeCallbacks(trailingHoverRunnable)
+                                hoverHandler.postDelayed(trailingHoverRunnable, 40L)
                             }
                         }
                     }
-                    val now = android.os.SystemClock.elapsedRealtime()
-                    if (event.buttonState == 0 && now - lastHoverJsMs >= 120L && wv.width > 0 && wv.height > 0) {
-                        lastHoverJsMs = now
-                        val nx = (event.x / wv.width.toFloat()).coerceIn(0f, 1f)
-                        val ny = (event.y / wv.height.toFloat()).coerceIn(0f, 1f)
-                        wv.evaluateJavascript(
-                            "window.__xopNativeHover && window.__xopNativeHover($nx, $ny);",
-                            null
-                        )
-                    }
+                    false
+                }
+                MotionEvent.ACTION_SCROLL -> {
+                    Log.d(
+                        "XopenerMouse",
+                        "scroll x=${event.x.toInt()} y=${event.y.toInt()} v=${event.getAxisValue(MotionEvent.AXIS_VSCROLL)}"
+                    )
                     false
                 }
                 MotionEvent.ACTION_BUTTON_PRESS -> {
                     lastMouseX = event.x
                     lastMouseY = event.y
+                    Log.d(
+                        "XopenerMouse",
+                        "button action=ACTION_BUTTON_PRESS btn=${event.actionButton} x=${event.x.toInt()} y=${event.y.toInt()}"
+                    )
                     if (event.actionButton == MotionEvent.BUTTON_SECONDARY) {
                         triggerMouseRightClick(wv, event.x, event.y)
                         true
                     } else {
                         if (!wv.hasFocus()) wv.requestFocus()
+                        wv.evaluateJavascript(
+                            "window.__xopSetMousePresent && window.__xopSetMousePresent(true);",
+                            null
+                        )
                         false
                     }
                 }
                 MotionEvent.ACTION_BUTTON_RELEASE -> {
+                    Log.d(
+                        "XopenerMouse",
+                        "button action=ACTION_BUTTON_RELEASE btn=${event.actionButton} x=${event.x.toInt()} y=${event.y.toInt()}"
+                    )
                     event.actionButton == MotionEvent.BUTTON_SECONDARY
                 }
                 else -> false
@@ -1058,6 +1214,10 @@ fun createConfiguredWebView(
                 MotionEvent.ACTION_DOWN -> {
                     lastMouseX = event.x
                     lastMouseY = event.y
+                    Log.d(
+                        "XopenerMouse",
+                        "touch ACTION_DOWN x=${event.x.toInt()} y=${event.y.toInt()} btn=${event.buttonState}"
+                    )
                     if ((event.buttonState and MotionEvent.BUTTON_SECONDARY) != 0) {
                         consumingRightClick = true
                         triggerMouseRightClick(wv, event.x, event.y)
@@ -1071,10 +1231,22 @@ fun createConfiguredWebView(
                 MotionEvent.ACTION_MOVE -> {
                     lastMouseX = event.x
                     lastMouseY = event.y
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (now - lastDragLogMs >= 180L) {
+                        lastDragLogMs = now
+                        Log.d(
+                            "XopenerMouse",
+                            "drag ACTION_MOVE x=${event.x.toInt()} y=${event.y.toInt()} btn=${event.buttonState}"
+                        )
+                    }
                     consumingRightClick
                 }
                 MotionEvent.ACTION_UP,
                 MotionEvent.ACTION_CANCEL -> {
+                    Log.d(
+                        "XopenerMouse",
+                        "touch ${MotionEvent.actionToString(event.actionMasked)} x=${event.x.toInt()} y=${event.y.toInt()} btn=${event.buttonState}"
+                    )
                     val wasRight = consumingRightClick ||
                         event.actionButton == MotionEvent.BUTTON_SECONDARY
                     consumingRightClick = false
@@ -1086,52 +1258,15 @@ fun createConfiguredWebView(
     }
 
     webView.setDownloadListener(DownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
-        val lower = url.lowercase(Locale.ROOT)
-        when {
-            lower.startsWith("http://") || lower.startsWith("https://") -> {
-                viewModel.requestDirectDownload(
-                    url = url,
-                    userAgent = userAgent,
-                    contentDisposition = contentDisposition,
-                    mimeType = mimetype,
-                    referer = webView.url
-                )
-            }
-            lower.startsWith("data:") -> {
-                viewModel.requestDataUrlDownload(
-                    dataUrl = url,
-                    fileName = contentDisposition?.let {
-                        android.webkit.URLUtil.guessFileName(url, it, mimetype)
-                    },
-                    mimeType = mimetype
-                )
-            }
-            lower.startsWith("blob:") -> {
-                val safeUrl = org.json.JSONObject.quote(url)
-                val safeMime = org.json.JSONObject.quote(mimetype.orEmpty())
-                val guessedName = android.webkit.URLUtil.guessFileName(url, contentDisposition, mimetype)
-                val safeName = org.json.JSONObject.quote(guessedName)
-                val fetchJs = """
-                    (function(){
-                      try {
-                        var u = $safeUrl;
-                        var m = $safeMime;
-                        var n = $safeName;
-                        fetch(u).then(function(r){ return r.blob(); }).then(function(b){
-                          var fr = new FileReader();
-                          fr.onloadend = function(){
-                            if (fr.result && window.XopenerDownload && typeof window.XopenerDownload.saveBase64Download === 'function') {
-                              window.XopenerDownload.saveBase64Download(String(fr.result), n, b.type || m || 'application/octet-stream');
-                            }
-                          };
-                          fr.readAsDataURL(b);
-                        }).catch(function(){});
-                      } catch(e){}
-                    })();
-                """.trimIndent()
-                webView.evaluateJavascript(fetchJs, null)
-            }
-        }
+        handleWebViewDownload(
+            webView = webView,
+            viewModel = viewModel,
+            url = url,
+            userAgent = userAgent,
+            contentDisposition = contentDisposition,
+            mimetype = mimetype,
+            referer = webView.url
+        )
     })
 
     val restored = if (savedState != null) {
@@ -1162,6 +1297,9 @@ private fun injectPageEnhancements(
     }
     if (settings.enabled && settings.popupBlockEnabled && !isWhitelisted) {
         view.evaluateJavascript(AdBlockerEngine.POPUP_GUARD_JS, null)
+    }
+    if (viewModel.blockAutoNewTabs.value) {
+        view.evaluateJavascript(AdBlockerEngine.AUTO_NEW_TAB_GUARD_JS, null)
     }
     if (viewModel.bypassCopyRestrictions.value) {
         view.evaluateJavascript(AdBlockerEngine.BYPASS_COPY_RESTRICTIONS_JS, null)
@@ -1265,18 +1403,89 @@ private fun createOAuthPopupWebView(
             }
         }
     }
+    popup.addJavascriptInterface(XopenerDownloadBridge(popup, viewModel), "XopenerDownload")
     popup.setDownloadListener { dlUrl, ua, cd, mime, _ ->
-        if (dlUrl.startsWith("http://", ignoreCase = true) || dlUrl.startsWith("https://", ignoreCase = true)) {
-            viewModel.requestDirectDownload(
-                url = dlUrl,
-                userAgent = ua,
-                contentDisposition = cd,
-                mimeType = mime,
-                referer = popup.url ?: parentTabId
-            )
-            viewModel.dismissPopupWebView(popup)
-            runCatching { popup.destroy() }
-        }
+        handleWebViewDownload(
+            webView = popup,
+            viewModel = viewModel,
+            url = dlUrl,
+            userAgent = ua,
+            contentDisposition = cd,
+            mimetype = mime,
+            referer = popup.url ?: parentTabId
+        )
+        viewModel.dismissPopupWebView(popup)
+        runCatching { popup.destroy() }
     }
     return popup
+}
+
+private fun handleWebViewDownload(
+    webView: WebView,
+    viewModel: BrowserViewModel,
+    url: String,
+    userAgent: String?,
+    contentDisposition: String?,
+    mimetype: String?,
+    referer: String?
+) {
+    val lower = url.trim().lowercase(Locale.ROOT)
+    when {
+        lower.startsWith("http://") || lower.startsWith("https://") -> {
+            viewModel.requestDirectDownload(
+                url = url.trim(),
+                userAgent = userAgent,
+                contentDisposition = contentDisposition,
+                mimeType = mimetype,
+                referer = referer
+            )
+        }
+        lower.startsWith("data:") -> {
+            viewModel.requestDataUrlDownload(
+                dataUrl = url,
+                fileName = contentDisposition?.let {
+                    android.webkit.URLUtil.guessFileName(url, it, mimetype)
+                },
+                mimeType = mimetype
+            )
+        }
+        lower.startsWith("blob:") -> {
+            val guessedName = android.webkit.URLUtil.guessFileName(url, contentDisposition, mimetype)
+            forwardBlobUrlToBridge(webView, url, mimetype.orEmpty(), guessedName)
+        }
+    }
+}
+
+private fun forwardBlobUrlToBridge(
+    webView: WebView,
+    blobUrl: String,
+    mimeHint: String,
+    guessedName: String
+) {
+    val safeUrl = org.json.JSONObject.quote(blobUrl)
+    val safeMime = org.json.JSONObject.quote(mimeHint)
+    val safeName = org.json.JSONObject.quote(guessedName)
+    val fetchJs = """
+        (function(){
+          try {
+            var u = $safeUrl;
+            var m = $safeMime;
+            var n = $safeName;
+            fetch(u).then(function(r){ return r.blob(); }).then(function(b){
+              var fr = new FileReader();
+              fr.onloadend = function(){
+                if (fr.result && window.XopenerDownload && typeof window.XopenerDownload.saveBase64Download === 'function') {
+                  window.XopenerDownload.saveBase64Download(String(fr.result), n, b.type || m || 'application/octet-stream');
+                }
+              };
+              fr.readAsDataURL(b);
+            }).catch(function(){
+              if (window.XopenerDownload && typeof window.XopenerDownload.onDownloadError === 'function') {
+                window.XopenerDownload.onDownloadError('İndirme verisi alınamadı');
+              }
+            });
+          } catch(e){}
+        })();
+    """.trimIndent()
+    webView.evaluateJavascript(fetchJs, null)
 }

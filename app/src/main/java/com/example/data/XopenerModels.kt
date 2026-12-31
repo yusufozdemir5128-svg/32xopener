@@ -35,8 +35,21 @@ data class AdBlockSettings(
     val enabled: Boolean = true,
     val cosmeticEnabled: Boolean = true,
     val popupBlockEnabled: Boolean = true,
-    val whitelistedHosts: Set<String> = emptySet()
+    val whitelistedHosts: Set<String> = emptySet(),
+    val allowedResourceHosts: Set<String> = emptySet()
 )
+
+enum class SiteVpnMode(val storageValue: String) {
+    AUTO("auto"),
+    ON("on"),
+    OFF("off");
+
+    companion object {
+        fun fromStorage(raw: String?): SiteVpnMode {
+            return entries.firstOrNull { it.storageValue == raw } ?: AUTO
+        }
+    }
+}
 
 data class AdBlockStats(
     val pageBlockedCount: Int = 0,

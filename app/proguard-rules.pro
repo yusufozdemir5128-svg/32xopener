@@ -19,3 +19,25 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+
+# Preserve WebView JavaScript bridge classes and annotated methods
+-keepattributes JavascriptInterface
+-keepclassmembers class com.example.ui.browser.XopenerNativeBridge {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keepclassmembers class com.example.ui.browser.XopenerAudioBridge {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keepclassmembers class com.example.ui.browser.XopenerFullscreenBridge {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keepclassmembers class com.example.ui.browser.XopenerDownloadBridge {
+    @android.webkit.JavascriptInterface <methods>;
+}
+-keepclassmembers class com.example.ui.browser.XopenerMediaBridge {
+    @android.webkit.JavascriptInterface <methods>;
+}
+
+# Preserve WireGuard tunnel JNI / backend classes
+-keep class com.wireguard.** { *; }
+-dontwarn com.wireguard.**

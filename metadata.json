@@ -1,6 +1,6 @@
 {
-  "name": "",
-  "description": "",
+  "name": "xopener",
+  "description": "Hızlı, gizlilik odaklı, reklam engelleyicili ve WireGuard VPN destekli Android tarayıcı",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

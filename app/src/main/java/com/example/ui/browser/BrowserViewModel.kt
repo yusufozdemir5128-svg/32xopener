@@ -19,6 +19,7 @@ import com.example.data.HtmlBridgeMapping
 import com.example.data.PendingWebPermissionPrompt
 import com.example.data.SitePermissionDecision
 import com.example.data.SitePermissionType
+import com.example.data.SiteVpnMode
 import com.example.data.SyncInfo
 import com.example.data.WebContextMenuState
 import com.example.data.XOPENER_HOME_URL
@@ -38,6 +39,7 @@ import com.example.downloads.MediaStreamType
 import com.example.downloads.PendingDownloadRequest
 import com.example.downloads.XopenerDownloadManager
 import com.example.vpn.PendingVpnImport
+import com.example.vpn.VpnConnectionState
 import com.example.vpn.WireGuardUiState
 import com.example.vpn.WireGuardVpnManager
 import android.content.Intent
@@ -138,9 +140,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private val _tabFavicons = MutableStateFlow<Map<String, Bitmap>>(emptyMap())
     val tabFavicons: StateFlow<Map<String, Bitmap>> = _tabFavicons.asStateFlow()
 
-    private val _tabTints = MutableStateFlow<Map<String, Int>>(
-        mapOf(HOME_TAB_ID to Color.rgb(122, 82, 186))
-    )
+    private val _tabTints = MutableStateFlow<Map<String, Int>>(emptyMap())
     val tabTints: StateFlow<Map<String, Int>> = _tabTints.asStateFlow()
 
     val document: StateFlow<XopenerDocument> = repository.document
@@ -155,6 +155,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     val rememberSession: StateFlow<Boolean> = repository.rememberSession
     val pauseHistory: StateFlow<Boolean> = repository.pauseHistory
     val autoUpdateProviders: StateFlow<Boolean> = repository.autoUpdateProviders
+    val blockAutoNewTabs: StateFlow<Boolean> = repository.blockAutoNewTabs
+    val dynamicTabWidth: StateFlow<Boolean> = repository.dynamicTabWidth
+    val accentColorHex: StateFlow<String> = repository.accentColorHex
+    val siteVpnModes: StateFlow<Map<String, SiteVpnMode>> = repository.siteVpnModes
     val adBlockSettings: StateFlow<AdBlockSettings> = repository.adBlockSettings
     val adBlockProviders: StateFlow<List<AdBlockProvider>> = repository.adBlockProviders
 
@@ -287,9 +291,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private var pendingForcePushEmpty = false
 
     private val tabPlayingFrames = HashMap<String, HashSet<String>>()
+    private var lastAutoVpnKey: String? = null
 
     init {
         adBlocker.settings = repository.adBlockSettings.value
+        repository.migrateLegacyFilterCachesIfNeeded()
         adBlocker.customBlockedDomains = repository.loadMergedCustomBlockedDomains()
         restoreSessionIfEnabled()
         viewModelScope.launch {
@@ -352,12 +358,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun autoUpdateStaleProvidersIfEnabled() {
-        if (!repository.autoUpdateProviders.value) return
         viewModelScope.launch {
             val now = System.currentTimeMillis()
             val staleThresholdMs = 24L * 60 * 60 * 1000
+            val autoEnabled = repository.autoUpdateProviders.value
             val stale = repository.adBlockProviders.value.filter {
-                it.enabled && (now - it.lastUpdatedAt > staleThresholdMs)
+                if (!it.enabled) return@filter false
+                val needsInitialFetch = it.lastUpdatedAt == 0L && it.domainCount == 0
+                needsInitialFetch || (autoEnabled && now - it.lastUpdatedAt > staleThresholdMs)
             }
             if (stale.isEmpty()) return@launch
             var updatedCount = 0
@@ -392,6 +400,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         _activeTabId.value = targetId
         persistSession()
         flushPendingXopenerPushIfHome(targetId)
+        applyPerSiteVpnForActiveTab()
     }
 
     private fun flushPendingXopenerPushIfHome(targetId: String) {
@@ -701,6 +710,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         if (tabId != HOME_TAB_ID) {
             assignFallbackTint(tabId, url)
         }
+        if (tabId == _activeTabId.value) {
+            applyPerSiteVpnForActiveTab()
+        }
         refreshAdBlockStats()
     }
 
@@ -755,6 +767,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             repository.recordHistoryVisit(url, title)
         }
         persistSession()
+        if (tabId == _activeTabId.value) {
+            applyPerSiteVpnForActiveTab()
+        }
         refreshAdBlockStats()
     }
 
@@ -795,6 +810,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         }
         if (urlChanged) {
             persistSession()
+            if (tabId == _activeTabId.value) {
+                applyPerSiteVpnForActiveTab()
+            }
         } else if (anyChanged) {
             // No need to spam SharedPreferences when only title/history buttons changed
         }
@@ -828,11 +846,9 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun assignFallbackTint(tabId: String, seed: String) {
-        val host = runCatching { Uri.parse(seed).host?.lowercase(Locale.ROOT)?.removePrefix("www.") }.getOrNull() ?: seed
-        val index = abs(host.hashCode()) % SUBTLE_DARK_TINT_PALETTE.size
         _tabTints.update { map ->
-            if (map.containsKey(tabId) && _tabFavicons.value.containsKey(tabId)) map
-            else map + (tabId to SUBTLE_DARK_TINT_PALETTE[index])
+            if (map.containsKey(tabId)) map
+            else map + (tabId to fallbackTintFor(seed))
         }
     }
 
@@ -1064,6 +1080,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         repository.setWebDarkMode(enabled)
     }
 
+    fun setAccentColorHex(hex: String) {
+        repository.setAccentColorHex(hex)
+    }
+
     fun setAlwaysHttps(enabled: Boolean) {
         repository.setAlwaysHttps(enabled)
     }
@@ -1087,6 +1107,61 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     fun setAutoUpdateProviders(enabled: Boolean) {
         repository.setAutoUpdateProviders(enabled)
+    }
+
+    fun setBlockAutoNewTabs(enabled: Boolean) {
+        repository.setBlockAutoNewTabs(enabled)
+    }
+
+    fun setDynamicTabWidth(enabled: Boolean) {
+        repository.setDynamicTabWidth(enabled)
+    }
+
+    fun getSiteVpnMode(host: String?): SiteVpnMode = repository.getSiteVpnMode(host)
+
+    fun setSiteVpnMode(host: String, mode: SiteVpnMode) {
+        repository.setSiteVpnMode(host, mode)
+        lastAutoVpnKey = null
+        applyPerSiteVpnForActiveTab()
+    }
+
+    private fun applyPerSiteVpnForActiveTab() {
+        if (repository.hideAllMode.value) return
+        val active = getActiveTab()
+        val host = if (active.isHome || active.isNewTab) {
+            null
+        } else {
+            runCatching {
+                Uri.parse(active.url).host?.lowercase(Locale.ROOT)?.removePrefix("www.")
+            }.getOrNull()
+        }
+        val mode = if (host != null) repository.getSiteVpnMode(host) else SiteVpnMode.AUTO
+        if (mode == SiteVpnMode.AUTO) {
+            lastAutoVpnKey = null
+            return
+        }
+        val key = "$host:${mode.name}"
+        if (lastAutoVpnKey == key) return
+        lastAutoVpnKey = key
+        val connState = vpnManager.uiState.value.connectionState
+        when (mode) {
+            SiteVpnMode.ON -> {
+                if (connState != VpnConnectionState.CONNECTED &&
+                    connState != VpnConnectionState.CONNECTING &&
+                    vpnManager.uiState.value.activeProfile != null
+                ) {
+                    toggleVpn(true)
+                }
+            }
+            SiteVpnMode.OFF -> {
+                if (connState == VpnConnectionState.CONNECTED ||
+                    connState == VpnConnectionState.CONNECTING
+                ) {
+                    toggleVpn(false)
+                }
+            }
+            SiteVpnMode.AUTO -> Unit
+        }
     }
 
     fun clearCache() {
@@ -2051,18 +2126,23 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         val lowerName = displayName.lowercase(Locale.ROOT)
 
         when {
-            mime.startsWith("video/") || lowerName.endsWith(".mp4") || lowerName.endsWith(".mkv") ||
-                lowerName.endsWith(".webm") || lowerName.endsWith(".mov") -> {
+            mime.startsWith("video/") || mime.startsWith("audio/") ||
+                lowerName.endsWith(".mp4") || lowerName.endsWith(".mkv") ||
+                lowerName.endsWith(".webm") || lowerName.endsWith(".mov") ||
+                lowerName.endsWith(".avi") || lowerName.endsWith(".3gp") ||
+                lowerName.endsWith(".m4v") || lowerName.endsWith(".mp3") ||
+                lowerName.endsWith(".wav") || lowerName.endsWith(".m4a") ||
+                lowerName.endsWith(".aac") || lowerName.endsWith(".ogg") ||
+                lowerName.endsWith(".flac") || lowerName.endsWith(".opus") -> {
                 _localViewerTarget.value = LocalViewerTarget.VideoUri(uri = uri, title = displayName)
             }
-            mime.startsWith("image/") || lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg") ||
-                lowerName.endsWith(".png") || lowerName.endsWith(".webp") || lowerName.endsWith(".gif") -> {
-                _localViewerTarget.value = LocalViewerTarget.ImageUri(uri = uri, title = displayName)
-            }
-            mime.contains("html") || lowerName.endsWith(".html") || lowerName.endsWith(".htm") -> {
+            mime.contains("svg") || lowerName.endsWith(".svg") ||
+                mime.contains("html") || lowerName.endsWith(".html") ||
+                lowerName.endsWith(".htm") || lowerName.endsWith(".xhtml") -> {
+                val ext = if (mime.contains("svg") || lowerName.endsWith(".svg")) "svg" else "html"
                 viewModelScope.launch {
                     val token = UUID.randomUUID().toString().replace("-", "").take(16)
-                    val destFile = File(localHtmlDir, "$token.html")
+                    val destFile = File(localHtmlDir, "$token.$ext")
                     val copied = withContext(Dispatchers.IO) {
                         runCatching {
                             app.contentResolver.openInputStream(uri)?.use { input ->
@@ -2072,7 +2152,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     }
                     if (copied) {
                         localHtmlFiles[token] = destFile
-                        val virtualUrl = "$XOPENER_ORIGIN/local/$token.html"
+                        val virtualUrl = "$XOPENER_ORIGIN/local/$token.$ext"
                         _showDownloadsScreen.value = false
                         openNewTab(virtualUrl, makeActive = true)
                     } else {
@@ -2080,14 +2160,42 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                     }
                 }
             }
+            mime.startsWith("image/") || lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg") ||
+                lowerName.endsWith(".png") || lowerName.endsWith(".webp") ||
+                lowerName.endsWith(".gif") || lowerName.endsWith(".bmp") -> {
+                _localViewerTarget.value = LocalViewerTarget.ImageUri(uri = uri, title = displayName)
+            }
+            mime == "application/pdf" || lowerName.endsWith(".pdf") -> {
+                _localViewerTarget.value = LocalViewerTarget.PdfUri(uri = uri, title = displayName)
+            }
+            mime.startsWith("text/") || mime == "application/json" || mime == "application/xml" ||
+                mime == "application/javascript" ||
+                lowerName.endsWith(".txt") || lowerName.endsWith(".log") ||
+                lowerName.endsWith(".md") || lowerName.endsWith(".csv") ||
+                lowerName.endsWith(".json") || lowerName.endsWith(".xml") ||
+                lowerName.endsWith(".js") || lowerName.endsWith(".css") ||
+                lowerName.endsWith(".kt") || lowerName.endsWith(".java") ||
+                lowerName.endsWith(".py") || lowerName.endsWith(".ini") ||
+                lowerName.endsWith(".conf") || lowerName.endsWith(".yaml") ||
+                lowerName.endsWith(".yml") -> {
+                _localViewerTarget.value = LocalViewerTarget.TextUri(uri = uri, title = displayName)
+            }
             else -> {
-                // Fallback to system viewer for PDFs, ZIPs, APKs, etc.
+                // Fallback to another app (excluding self so we never loop back into Xopener)
                 runCatching {
-                    val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                    val baseIntent = Intent(Intent.ACTION_VIEW).apply {
                         setDataAndType(uri, mime.ifBlank { "*/*" })
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     }
-                    app.startActivity(viewIntent)
+                    val candidates = app.packageManager.queryIntentActivities(baseIntent, 0)
+                        .filter { it.activityInfo.packageName != app.packageName }
+                    val targetInfo = candidates.firstOrNull()
+                        ?: error("Uygun uygulama yok")
+                    val targetIntent = Intent(baseIntent).apply {
+                        setClassName(targetInfo.activityInfo.packageName, targetInfo.activityInfo.name)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    app.startActivity(targetIntent)
                 }.onFailure {
                     _events.tryEmit(BrowserUiEvent.ShowMessage(app.getString(R.string.viewer_unsupported_file)))
                 }
@@ -2096,10 +2204,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun openLocalHtmlStream(path: String): InputStream? {
-        if (!path.startsWith("/local/") || !path.endsWith(".html")) return null
-        val token = path.removePrefix("/local/").removeSuffix(".html")
+        if (!path.startsWith("/local/")) return null
+        val ext = when {
+            path.endsWith(".html") -> ".html"
+            path.endsWith(".svg") -> ".svg"
+            else -> return null
+        }
+        val token = path.removePrefix("/local/").removeSuffix(ext)
         if (!token.matches(Regex("^[a-f0-9]{8,32}$"))) return null
-        val file = localHtmlFiles[token] ?: File(localHtmlDir, "$token.html").takeIf { it.exists() } ?: return null
+        val file = localHtmlFiles[token] ?: File(localHtmlDir, "$token$ext").takeIf { it.exists() } ?: return null
         return runCatching { file.inputStream() }.getOrNull()
     }
 
@@ -2326,6 +2439,24 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         reloadActiveIfWeb()
     }
 
+    fun toggleAllowedResourceHost(rawHost: String) {
+        val host = rawHost.trim().lowercase(Locale.ROOT).removePrefix("www.").trimEnd('.')
+        if (host.isEmpty()) return
+        val current = repository.adBlockSettings.value
+        val updatedSet = current.allowedResourceHosts.toMutableSet()
+        val nowAllowed = updatedSet.add(host)
+        if (!nowAllowed) {
+            updatedSet.remove(host)
+        }
+        repository.updateAdBlockSettings(current.copy(allowedResourceHosts = updatedSet))
+        _events.tryEmit(
+            BrowserUiEvent.ShowMessage(
+                if (nowAllowed) "İzin verildi: $host" else "Tekrar engellendi: $host"
+            )
+        )
+        reloadActiveIfWeb()
+    }
+
     fun resetAdBlockStats() {
         adBlocker.resetAllStats()
         lastPersistedBlockedCount = 0L
@@ -2535,6 +2666,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 adBlocker.customBlockedDomains = withContext(Dispatchers.IO) {
                     repository.loadMergedCustomBlockedDomains()
                 }
+                adBlocker.setTotalBlocked(repository.getTotalBlockedPersisted())
+                lastPersistedBlockedCount = repository.getTotalBlockedPersisted()
+                refreshAdBlockStats()
+                applyPerSiteVpnForActiveTab()
                 _sitePermissionVersion.update { it + 1 }
                 pushCurrentDataToXopener(forcePushEmpty = true)
                 _events.tryEmit(
@@ -2588,19 +2723,23 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         const val GOOGLE_HOME_URL = "https://www.google.com"
         private const val MAX_UNDO_CLOSED_STACK = 20
 
-        // Muted, tasteful dark-mode-friendly tint seeds so adjacent tabs always stay clearly distinct
+        // Muted, tasteful dark-mode-friendly tint seeds (no purple/indigo defaults)
         private val SUBTLE_DARK_TINT_PALETTE = intArrayOf(
             Color.rgb(66, 133, 244),  // soft blue
             Color.rgb(3, 180, 165),   // teal
-            Color.rgb(187, 134, 252), // violet
             Color.rgb(235, 132, 65),  // warm amber
             Color.rgb(219, 84, 114),  // muted rose
             Color.rgb(88, 168, 108),  // sage green
-            Color.rgb(98, 114, 224),  // indigo
             Color.rgb(198, 148, 52),  // bronze gold
-            Color.rgb(74, 164, 200),  // slate cyan
-            Color.rgb(168, 92, 168)   // plum
+            Color.rgb(74, 164, 200)   // slate cyan
         )
+
+        fun fallbackTintFor(seed: String): Int {
+            val host = runCatching { Uri.parse(seed).host?.lowercase(Locale.ROOT)?.removePrefix("www.") }.getOrNull() ?: seed
+            val rawHash = host.hashCode()
+            val safeHash = if (rawHash == Int.MIN_VALUE) 0 else abs(rawHash)
+            return SUBTLE_DARK_TINT_PALETTE[safeHash % SUBTLE_DARK_TINT_PALETTE.size]
+        }
 
         fun applyDarkModeToWebView(webView: WebView, darkMode: Boolean) {
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {

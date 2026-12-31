@@ -38,6 +38,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -62,31 +63,37 @@ import com.example.data.SiteDataManager
 import com.example.data.SitePermissionDecision
 import com.example.data.SitePermissionType
 
+/**
+ * Address-bar site data sheet: strictly shows ONLY the currently open site's cookies,
+ * storage usage, and compact per-site permissions. All other sites are managed from Settings.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SiteDataSheet(
     activeUrl: String?,
-    knownHosts: List<String>,
     sitePermissions: Map<SitePermissionType, SitePermissionDecision> = emptyMap(),
     androidPermissionsGranted: Map<SitePermissionType, Boolean> = emptyMap(),
     onSetSitePermission: (host: String, type: SitePermissionType, decision: SitePermissionDecision) -> Unit = { _, _, _ -> },
     onRequestOsPermission: (SitePermissionType) -> Unit = {},
     onDismiss: () -> Unit,
-    onSiteCleared: (host: String) -> Unit,
-    onAllCleared: () -> Unit
+    onSiteCleared: (host: String) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var refreshTick by remember { mutableIntStateOf(0) }
     var isLoading by remember { mutableStateOf(true) }
     var currentSite by remember { mutableStateOf<SiteDataEntry?>(null) }
-    var allSites by remember { mutableStateOf<List<SiteDataEntry>>(emptyList()) }
 
     LaunchedEffect(activeUrl, refreshTick) {
-        isLoading = true
-        SiteDataManager.loadSiteData(activeUrl, knownHosts) { cur, all ->
-            currentSite = cur
-            allSites = all
+        if (activeUrl.isNullOrBlank()) {
+            currentSite = null
             isLoading = false
+        } else {
+            isLoading = true
+            val hostOnly = SiteDataManager.extractHost(activeUrl)
+            SiteDataManager.loadSiteData(activeUrl, listOfNotNull(hostOnly)) { cur, _ ->
+                currentSite = cur
+                isLoading = false
+            }
         }
     }
 
@@ -99,24 +106,24 @@ fun SiteDataSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 18.dp)
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 16.dp)
                 .navigationBarsPadding(),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Cookie,
                     contentDescription = null,
                     tint = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(24.dp)
+                    modifier = Modifier.size(22.dp)
                 )
                 Text(
                     text = stringResource(R.string.site_data_title),
-                    style = MaterialTheme.typography.titleLarge
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
                 )
             }
 
@@ -124,39 +131,47 @@ fun SiteDataSheet(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 24.dp),
+                        .padding(vertical = 20.dp),
                     horizontalArrangement = Arrangement.Center
                 ) {
-                    CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
+                    CircularProgressIndicator(modifier = Modifier.size(26.dp), strokeWidth = 2.5.dp)
                 }
             } else {
-                // Current active site card
-                currentSite?.let { site ->
-                    Text(
-                        text = stringResource(R.string.site_data_current_site),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.primary
-                    )
+                val site = currentSite
+                if (site == null) {
                     Surface(
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = stringResource(R.string.site_data_empty),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(14.dp)
+                        )
+                    }
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerLowest,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(14.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.Language,
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.secondary,
-                                    modifier = Modifier.size(20.dp)
+                                    modifier = Modifier.size(18.dp)
                                 )
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
@@ -180,62 +195,56 @@ fun SiteDataSheet(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 }
+                                IconButton(
+                                    onClick = {
+                                        SiteDataManager.clearSiteData(site.host, site.origin) {
+                                            onSiteCleared(site.host)
+                                            refreshTick++
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("site_data_clear_current_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Delete,
+                                        contentDescription = stringResource(R.string.site_data_clear_current),
+                                        tint = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
                             }
                             if (site.cookieNames.isNotEmpty()) {
                                 Text(
-                                    text = site.cookieNames.take(8).joinToString(", ") +
-                                        if (site.cookieNames.size > 8) " +${site.cookieNames.size - 8}" else "",
+                                    text = site.cookieNames.take(6).joinToString(", ") +
+                                        if (site.cookieNames.size > 6) " +${site.cookieNames.size - 6}" else "",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    maxLines = 2,
+                                    maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                            }
-                            OutlinedButton(
-                                onClick = {
-                                    SiteDataManager.clearSiteData(site.host, site.origin) {
-                                        onSiteCleared(site.host)
-                                        refreshTick++
-                                    }
-                                },
-                                shape = RoundedCornerShape(10.dp),
-                                colors = ButtonDefaults.outlinedButtonColors(
-                                    contentColor = MaterialTheme.colorScheme.error
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp)
-                                    .testTag("site_data_clear_current_button")
-                            ) {
-                                Icon(Icons.Rounded.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(stringResource(R.string.site_data_clear_current))
                             }
                         }
                     }
 
-                    // Per-site Permissions section (Camera, Microphone, Location, Protected Media)
+                    // Compact Per-site Permissions section
                     Text(
                         text = stringResource(R.string.site_permissions_title),
-                        style = MaterialTheme.typography.labelLarge,
+                        style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary
                     )
                     Surface(
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(12.dp),
                         color = MaterialTheme.colorScheme.surfaceContainerLowest,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                .padding(horizontal = 10.dp, vertical = 2.dp)
                         ) {
                             SitePermissionType.entries.forEachIndexed { idx, permType ->
                                 val decision = sitePermissions[permType] ?: SitePermissionDecision.ASK
                                 val osGranted = androidPermissionsGranted[permType] ?: true
-                                SitePermissionRow(
-                                    host = site.host,
+                                CompactSitePermissionRow(
                                     type = permType,
                                     decision = decision,
                                     osGranted = osGranted,
@@ -246,122 +255,12 @@ fun SiteDataSheet(
                                 )
                                 if (idx < SitePermissionType.entries.lastIndex) {
                                     HorizontalDivider(
-                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
                                         thickness = 0.5.dp
                                     )
                                 }
                             }
                         }
-                    }
-
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                }
-
-                // All registered sites list
-                Text(
-                    text = stringResource(R.string.site_data_all_sites) + " (${allSites.size})",
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.primary
-                )
-
-                if (allSites.isEmpty()) {
-                    Text(
-                        text = stringResource(R.string.site_data_empty),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(vertical = 8.dp)
-                    )
-                } else {
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 260.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        items(allSites, key = { it.host }) { entry ->
-                            Surface(
-                                shape = RoundedCornerShape(12.dp),
-                                color = MaterialTheme.colorScheme.surfaceContainerLowest,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("site_data_item_${entry.host}")
-                            ) {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Language,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(10.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = entry.host,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        val details = buildList {
-                                            if (entry.usageBytes > 0L) add(SiteDataManager.formatBytes(entry.usageBytes))
-                                            if (entry.cookieCount > 0) {
-                                                add(stringResource(R.string.site_data_cookies_count, entry.cookieCount))
-                                            }
-                                        }.joinToString(" · ")
-                                        if (details.isNotEmpty()) {
-                                            Text(
-                                                text = details,
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                    }
-                                    IconButton(
-                                        onClick = {
-                                            SiteDataManager.clearSiteData(entry.host, entry.origin) {
-                                                onSiteCleared(entry.host)
-                                                refreshTick++
-                                            }
-                                        },
-                                        modifier = Modifier.testTag("site_data_delete_${entry.host}")
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Delete,
-                                            contentDescription = stringResource(R.string.cd_delete_history_item),
-                                            tint = MaterialTheme.colorScheme.error,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                if (allSites.isNotEmpty() || currentSite != null) {
-                    OutlinedButton(
-                        onClick = {
-                            SiteDataManager.clearAllSiteData {
-                                onAllCleared()
-                                refreshTick++
-                            }
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            contentColor = MaterialTheme.colorScheme.error
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp)
-                            .testTag("site_data_clear_all_button")
-                    ) {
-                        Icon(Icons.Rounded.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(stringResource(R.string.site_data_clear_all))
                     }
                 }
             }
@@ -369,9 +268,180 @@ fun SiteDataSheet(
     }
 }
 
+/**
+ * Settings-hosted delete-only manager for all stored site cookies and storage data.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun SitePermissionRow(
-    host: String,
+fun AllSiteDataManagerSheet(
+    knownHosts: List<String>,
+    onDismiss: () -> Unit,
+    onSiteCleared: (host: String) -> Unit,
+    onAllCleared: () -> Unit
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var refreshTick by remember { mutableIntStateOf(0) }
+    var isLoading by remember { mutableStateOf(true) }
+    var allSites by remember { mutableStateOf<List<SiteDataEntry>>(emptyList()) }
+
+    LaunchedEffect(refreshTick) {
+        isLoading = true
+        SiteDataManager.loadSiteData(null, knownHosts) { _, all ->
+            allSites = all
+            isLoading = false
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surfaceContainer,
+        contentColor = MaterialTheme.colorScheme.onSurface
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp)
+                .padding(bottom = 16.dp)
+                .navigationBarsPadding(),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Cookie,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(22.dp)
+                )
+                Text(
+                    text = stringResource(R.string.site_data_all_sites) +
+                        if (!isLoading) " (${allSites.size})" else "",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                )
+            }
+
+            if (isLoading) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 24.dp),
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(26.dp), strokeWidth = 2.5.dp)
+                }
+            } else if (allSites.isEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = stringResource(R.string.site_data_empty),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(14.dp)
+                    )
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 360.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    items(allSites, key = { it.host }) { entry ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("site_data_item_${entry.host}")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 10.dp, end = 2.dp, top = 2.dp, bottom = 2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Language,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = entry.host,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    val details = buildList {
+                                        if (entry.usageBytes > 0L) add(SiteDataManager.formatBytes(entry.usageBytes))
+                                        if (entry.cookieCount > 0) {
+                                            add(stringResource(R.string.site_data_cookies_count, entry.cookieCount))
+                                        }
+                                    }.joinToString(" · ")
+                                    if (details.isNotEmpty()) {
+                                        Text(
+                                            text = details,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = {
+                                        SiteDataManager.clearSiteData(entry.host, entry.origin) {
+                                            onSiteCleared(entry.host)
+                                            refreshTick++
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("site_data_delete_${entry.host}")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Delete,
+                                        contentDescription = stringResource(R.string.cd_delete_history_item),
+                                        tint = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        SiteDataManager.clearAllSiteData {
+                            onAllCleared()
+                            refreshTick++
+                        }
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("site_data_clear_all_button")
+                ) {
+                    Icon(Icons.Rounded.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(stringResource(R.string.site_data_clear_all))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactSitePermissionRow(
     type: SitePermissionType,
     decision: SitePermissionDecision,
     osGranted: Boolean,
@@ -392,129 +462,120 @@ private fun SitePermissionRow(
     }
     val showOsWarning = !osGranted && type.androidPermissions.isNotEmpty()
 
-    Column(
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 4.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+            .padding(vertical = 1.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = when (decision) {
-                    SitePermissionDecision.ALLOW -> Color(0xFF4ADE80)
-                    SitePermissionDecision.BLOCK -> MaterialTheme.colorScheme.error
-                    SitePermissionDecision.ASK -> MaterialTheme.colorScheme.onSurfaceVariant
-                },
-                modifier = Modifier.size(18.dp)
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = when (decision) {
+                SitePermissionDecision.ALLOW -> Color(0xFF4ADE80)
+                SitePermissionDecision.BLOCK -> MaterialTheme.colorScheme.error
+                SitePermissionDecision.ASK -> MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            modifier = Modifier.size(16.dp)
+        )
+        Column(modifier = Modifier.weight(1.1f)) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (showOsWarning) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable { onRequestOsPermission() }
-                            .padding(vertical = 2.dp)
-                            .testTag("site_perm_os_grant_${type.key}")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Warning,
-                            contentDescription = null,
-                            tint = Color(0xFFFBBF24),
-                            modifier = Modifier.size(12.dp)
-                        )
-                        Text(
-                            text = stringResource(R.string.site_perm_grant_android),
-                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = Color(0xFFFBBF24)
-                        )
-                    }
+            if (showOsWarning) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(4.dp))
+                        .clickable { onRequestOsPermission() }
+                        .testTag("site_perm_os_grant_${type.key}")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Warning,
+                        contentDescription = null,
+                        tint = Color(0xFFFBBF24),
+                        modifier = Modifier.size(11.dp)
+                    )
+                    Text(
+                        text = stringResource(R.string.site_perm_grant_android),
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                        color = Color(0xFFFBBF24),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            PermissionChoiceChip(
+        Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+            CompactPermissionChip(
                 text = stringResource(R.string.site_perm_allow),
                 selected = decision == SitePermissionDecision.ALLOW,
                 activeColor = Color(0xFF22C55E),
                 onClick = { onDecisionChange(SitePermissionDecision.ALLOW) },
-                testTag = "site_perm_${type.key}_allow",
-                modifier = Modifier.weight(1f)
+                testTag = "site_perm_${type.key}_allow"
             )
-            PermissionChoiceChip(
+            CompactPermissionChip(
                 text = stringResource(R.string.site_perm_ask),
                 selected = decision == SitePermissionDecision.ASK,
                 activeColor = MaterialTheme.colorScheme.primary,
                 onClick = { onDecisionChange(SitePermissionDecision.ASK) },
-                testTag = "site_perm_${type.key}_ask",
-                modifier = Modifier.weight(1f)
+                testTag = "site_perm_${type.key}_ask"
             )
-            PermissionChoiceChip(
+            CompactPermissionChip(
                 text = stringResource(R.string.site_perm_block),
                 selected = decision == SitePermissionDecision.BLOCK,
                 activeColor = MaterialTheme.colorScheme.error,
                 onClick = { onDecisionChange(SitePermissionDecision.BLOCK) },
-                testTag = "site_perm_${type.key}_block",
-                modifier = Modifier.weight(1f)
+                testTag = "site_perm_${type.key}_block"
             )
         }
     }
 }
 
 @Composable
-private fun PermissionChoiceChip(
+private fun CompactPermissionChip(
     text: String,
     selected: Boolean,
     activeColor: Color,
     onClick: () -> Unit,
-    testTag: String,
-    modifier: Modifier = Modifier
+    testTag: String
 ) {
     Box(
-        modifier = modifier
+        modifier = Modifier
+            .minimumInteractiveComponentSize()
             .height(48.dp)
-            .clip(RoundedCornerShape(8.dp))
+            .clip(RoundedCornerShape(7.dp))
             .clickable { onClick() }
             .testTag(testTag),
         contentAlignment = Alignment.Center
     ) {
         Surface(
-            shape = RoundedCornerShape(8.dp),
+            shape = RoundedCornerShape(7.dp),
             color = if (selected) activeColor.copy(alpha = 0.2f) else MaterialTheme.colorScheme.surfaceContainer,
             border = BorderStroke(
-                width = if (selected) 1.dp else 0.75.dp,
+                width = if (selected) 1.dp else 0.7.dp,
                 color = if (selected) activeColor.copy(alpha = 0.85f) else MaterialTheme.colorScheme.outlineVariant
             ),
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(34.dp)
+            modifier = Modifier.height(26.dp)
         ) {
-            Box(contentAlignment = Alignment.Center) {
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier.padding(horizontal = 7.dp)
+            ) {
                 Text(
                     text = text,
                     style = MaterialTheme.typography.labelSmall.copy(
-                        fontSize = 11.sp,
+                        fontSize = 10.sp,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
                     ),
                     color = if (selected) activeColor else MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    maxLines = 1
                 )
             }
         }

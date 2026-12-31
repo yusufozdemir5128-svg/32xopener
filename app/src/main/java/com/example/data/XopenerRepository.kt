@@ -60,6 +60,20 @@ class XopenerRepository(context: Context) {
     private val _hideAllMode = MutableStateFlow(prefs.getBoolean(KEY_HIDE_ALL_MODE, false))
     val hideAllMode: StateFlow<Boolean> = _hideAllMode.asStateFlow()
 
+    private val _blockAutoNewTabs = MutableStateFlow(prefs.getBoolean(KEY_BLOCK_AUTO_NEW_TABS, true))
+    val blockAutoNewTabs: StateFlow<Boolean> = _blockAutoNewTabs.asStateFlow()
+
+    private val _dynamicTabWidth = MutableStateFlow(prefs.getBoolean(KEY_DYNAMIC_TAB_WIDTH, true))
+    val dynamicTabWidth: StateFlow<Boolean> = _dynamicTabWidth.asStateFlow()
+
+    private val _accentColorHex = MutableStateFlow(
+        prefs.getString(KEY_ACCENT_COLOR_HEX, null)?.takeIf { it.isNotBlank() } ?: "#EF4444"
+    )
+    val accentColorHex: StateFlow<String> = _accentColorHex.asStateFlow()
+
+    private val _siteVpnModes = MutableStateFlow(loadSiteVpnModes())
+    val siteVpnModes: StateFlow<Map<String, SiteVpnMode>> = _siteVpnModes.asStateFlow()
+
     private val _askBeforeDownload = MutableStateFlow(prefs.getBoolean(KEY_ASK_BEFORE_DOWNLOAD, true))
     val askBeforeDownload: StateFlow<Boolean> = _askBeforeDownload.asStateFlow()
 
@@ -95,11 +109,13 @@ class XopenerRepository(context: Context) {
 
     private fun loadAdBlockSettings(): AdBlockSettings {
         val whitelist = prefs.getStringSet(KEY_ADBLOCK_WHITELIST, emptySet())?.toSet() ?: emptySet()
+        val allowedResources = prefs.getStringSet(KEY_ADBLOCK_ALLOWED_HOSTS, emptySet())?.toSet() ?: emptySet()
         return AdBlockSettings(
             enabled = prefs.getBoolean(KEY_ADBLOCK_ENABLED, true),
             cosmeticEnabled = prefs.getBoolean(KEY_ADBLOCK_COSMETIC, true),
             popupBlockEnabled = prefs.getBoolean(KEY_ADBLOCK_POPUP, true),
-            whitelistedHosts = whitelist
+            whitelistedHosts = whitelist,
+            allowedResourceHosts = allowedResources
         )
     }
 
@@ -182,6 +198,58 @@ class XopenerRepository(context: Context) {
     fun setAskBeforeDownload(ask: Boolean) {
         prefs.edit().putBoolean(KEY_ASK_BEFORE_DOWNLOAD, ask).apply()
         _askBeforeDownload.value = ask
+    }
+
+    fun setBlockAutoNewTabs(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_BLOCK_AUTO_NEW_TABS, enabled).apply()
+        _blockAutoNewTabs.value = enabled
+    }
+
+    fun setDynamicTabWidth(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_DYNAMIC_TAB_WIDTH, enabled).apply()
+        _dynamicTabWidth.value = enabled
+    }
+
+    fun setAccentColorHex(hex: String) {
+        val normalized = hex.trim().uppercase()
+            .let { if (it.startsWith("#")) it else "#$it" }
+            .takeIf { Regex("^#[0-9A-F]{6}$").matches(it) } ?: "#EF4444"
+        prefs.edit().putString(KEY_ACCENT_COLOR_HEX, normalized).apply()
+        _accentColorHex.value = normalized
+    }
+
+    // ---------- PER-SITE VPN MODE ----------
+    private fun loadSiteVpnModes(): Map<String, SiteVpnMode> {
+        val result = HashMap<String, SiteVpnMode>()
+        prefs.all.forEach { (k, v) ->
+            if (k.startsWith(KEY_SITE_VPN_PREFIX) && v is String) {
+                val host = k.removePrefix(KEY_SITE_VPN_PREFIX)
+                val mode = SiteVpnMode.fromStorage(v)
+                if (host.isNotEmpty() && mode != SiteVpnMode.AUTO) {
+                    result[host] = mode
+                }
+            }
+        }
+        return result
+    }
+
+    fun getSiteVpnMode(host: String?): SiteVpnMode {
+        val clean = host?.let { normalizePermissionHost(it) }.orEmpty()
+        if (clean.isEmpty()) return SiteVpnMode.AUTO
+        return _siteVpnModes.value[clean] ?: SiteVpnMode.AUTO
+    }
+
+    fun setSiteVpnMode(host: String, mode: SiteVpnMode) {
+        val clean = normalizePermissionHost(host)
+        if (clean.isEmpty()) return
+        val key = "$KEY_SITE_VPN_PREFIX$clean"
+        prefs.edit().apply {
+            if (mode == SiteVpnMode.AUTO) remove(key)
+            else putString(key, mode.storageValue)
+        }.apply()
+        val updated = _siteVpnModes.value.toMutableMap()
+        if (mode == SiteVpnMode.AUTO) updated.remove(clean) else updated[clean] = mode
+        _siteVpnModes.value = updated
     }
 
     fun setDefaultDownloadFolder(treeUri: Uri?, displayName: String) {
@@ -355,28 +423,51 @@ class XopenerRepository(context: Context) {
 
     // ---------- AD BLOCK FILTER PROVIDERS ----------
     private fun loadProviders(): List<AdBlockProvider> {
-        val raw = prefs.getString(KEY_ADBLOCK_PROVIDERS, null) ?: return emptyList()
-        return runCatching {
-            val arr = JSONArray(raw)
-            buildList {
-                for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    val id = o.optString("id").takeIf { it.isNotBlank() } ?: continue
-                    val url = o.optString("url").takeIf { it.isNotBlank() } ?: continue
-                    add(
-                        AdBlockProvider(
-                            id = id,
-                            name = o.optString("name", url).ifBlank { url },
-                            url = url,
-                            enabled = o.optBoolean("enabled", true),
-                            domainCount = o.optInt("domainCount", 0),
-                            lastUpdatedAt = o.optLong("lastUpdatedAt", 0L),
-                            isBuiltIn = false
+        val raw = prefs.getString(KEY_ADBLOCK_PROVIDERS, null)
+        val loaded = if (raw != null) {
+            runCatching {
+                val arr = JSONArray(raw)
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val o = arr.optJSONObject(i) ?: continue
+                        val id = o.optString("id").takeIf { it.isNotBlank() } ?: continue
+                        val url = o.optString("url").takeIf { it.isNotBlank() } ?: continue
+                        add(
+                            AdBlockProvider(
+                                id = id,
+                                name = o.optString("name", url).ifBlank { url },
+                                url = url,
+                                enabled = o.optBoolean("enabled", true),
+                                domainCount = o.optInt("domainCount", 0),
+                                lastUpdatedAt = o.optLong("lastUpdatedAt", 0L),
+                                isBuiltIn = o.optBoolean("isBuiltIn", id == BUILTIN_UBLOCK_ID)
+                            )
                         )
-                    )
+                    }
                 }
-            }
-        }.getOrDefault(emptyList())
+            }.getOrDefault(emptyList())
+        } else {
+            emptyList()
+        }
+
+        // Pre-seed uBlock Origin as default ready provider on first launch (unless user explicitly removed it)
+        val seededFlag = prefs.getBoolean(KEY_UBLOCK_SEEDED, false)
+        if (!seededFlag && loaded.none { it.id == BUILTIN_UBLOCK_ID || it.url.contains("ublockorigin", ignoreCase = true) }) {
+            val uBlockProvider = AdBlockProvider(
+                id = BUILTIN_UBLOCK_ID,
+                name = "uBlock Origin",
+                url = BUILTIN_UBLOCK_URL,
+                enabled = true,
+                domainCount = 0,
+                lastUpdatedAt = 0L,
+                isBuiltIn = true
+            )
+            val seededList = listOf(uBlockProvider) + loaded
+            prefs.edit().putBoolean(KEY_UBLOCK_SEEDED, true).apply()
+            saveProviders(seededList)
+            return seededList
+        }
+        return loaded
     }
 
     private fun saveProviders(list: List<AdBlockProvider>) {
@@ -390,10 +481,29 @@ class XopenerRepository(context: Context) {
                     put("enabled", p.enabled)
                     put("domainCount", p.domainCount)
                     put("lastUpdatedAt", p.lastUpdatedAt)
+                    put("isBuiltIn", p.isBuiltIn)
                 }
             )
         }
         prefs.edit().putString(KEY_ADBLOCK_PROVIDERS, arr.toString()).apply()
+    }
+
+    fun migrateLegacyFilterCachesIfNeeded(): Boolean {
+        if (prefs.getInt(KEY_ADBLOCK_FILTER_VERSION, 0) >= CURRENT_FILTER_PARSER_VERSION) {
+            return false
+        }
+        providersDir.listFiles()?.forEach { f ->
+            if (f.isFile && f.name.endsWith(".txt")) {
+                runCatching { f.delete() }
+            }
+        }
+        val resetList = _adBlockProviders.value.map { p ->
+            p.copy(domainCount = 0, lastUpdatedAt = 0L)
+        }
+        _adBlockProviders.value = resetList
+        saveProviders(resetList)
+        prefs.edit().putInt(KEY_ADBLOCK_FILTER_VERSION, CURRENT_FILTER_PARSER_VERSION).apply()
+        return true
     }
 
     fun loadMergedCustomBlockedDomains(): Set<String> {
@@ -414,6 +524,364 @@ class XopenerRepository(context: Context) {
         return merged
     }
 
+    private data class FetchedBody(val body: String, val contentType: String)
+
+    private fun fetchUrlBody(
+        urlStr: String,
+        maxChars: Int = 10 * 1024 * 1024,
+        acceptHeader: String? = null
+    ): FetchedBody {
+        var currentUrl = urlStr
+        var redirects = 0
+        while (true) {
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 10_000
+                readTimeout = 18_000
+                instanceFollowRedirects = false
+                setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) XopenerBrowser")
+                if (acceptHeader != null) setRequestProperty("Accept", acceptHeader)
+            }
+            var redirectTarget: String? = null
+            try {
+                val code = conn.responseCode
+                if (code in listOf(301, 302, 303, 307, 308)) {
+                    val location = conn.getHeaderField("Location")?.trim()
+                    if (!location.isNullOrEmpty() && redirects < 5) {
+                        redirectTarget = URL(URL(currentUrl), location).toString()
+                    } else {
+                        error("HTTP $code")
+                    }
+                } else {
+                    if (code !in 200..299) {
+                        if (code == 403 && currentUrl.contains("api.github.com")) {
+                            error("GitHub API sınırı (403). raw.githubusercontent.com bağlantısını kullanın.")
+                        }
+                        error("HTTP $code")
+                    }
+                    val cType = conn.contentType?.lowercase().orEmpty()
+                    val isGz = currentUrl.substringBefore('?').lowercase().endsWith(".gz") ||
+                        cType.contains("application/gzip") ||
+                        cType.contains("application/x-gzip")
+                    val rawStream = conn.inputStream
+                    val stream = if (isGz) java.util.zip.GZIPInputStream(rawStream) else rawStream
+                    val body = stream.bufferedReader(StandardCharsets.UTF_8).use { reader ->
+                        val sb = StringBuilder()
+                        val buf = CharArray(8192)
+                        while (sb.length < maxChars) {
+                            val read = reader.read(buf)
+                            if (read <= 0) break
+                            sb.append(buf, 0, read)
+                        }
+                        sb.toString()
+                    }
+                    return FetchedBody(body, cType)
+                }
+            } finally {
+                conn.disconnect()
+            }
+            if (redirectTarget != null) {
+                currentUrl = redirectTarget
+                redirects++
+            }
+        }
+    }
+
+    private fun isCandidateFilterFileName(lowerName: String): Boolean {
+        if (lowerName.isEmpty()) return false
+        if (lowerName.startsWith("readme") ||
+            lowerName.startsWith("license") ||
+            lowerName.startsWith("licence") ||
+            lowerName.startsWith("changelog") ||
+            lowerName.startsWith("contributing") ||
+            lowerName.startsWith("code_of_conduct") ||
+            lowerName.startsWith("security") ||
+            lowerName.startsWith(".")
+        ) return false
+        val skipExts = listOf(
+            ".md", ".markdown", ".rst", ".json", ".yml", ".yaml", ".xml", ".toml",
+            ".js", ".mjs", ".cjs", ".ts", ".py", ".sh", ".bat", ".ps1", ".go", ".rs",
+            ".kt", ".java", ".c", ".cpp", ".h", ".php", ".rb", ".html", ".htm", ".css",
+            ".scss", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".pdf",
+            ".zip", ".tar", ".7z", ".rar", ".woff", ".woff2", ".ttf", ".lock", ".sum"
+        )
+        if (skipExts.any { lowerName.endsWith(it) }) return false
+        val filterExts = listOf(
+            ".txt", ".txt.gz", ".list", ".hosts", ".filter", ".filters", ".abp",
+            ".adblock", ".ubo", ".ublock", ".rules", ".blocklist", ".domains",
+            ".domain", ".conf", ".tpl", ".dns", ".rpz"
+        )
+        if (filterExts.any { lowerName.endsWith(it) }) return true
+        return !lowerName.contains('.') &&
+            (lowerName.contains("host") ||
+                lowerName.contains("filter") ||
+                lowerName.contains("block") ||
+                lowerName.contains("ad") ||
+                lowerName.contains("list") ||
+                lowerName.contains("easy") ||
+                lowerName.contains("privacy"))
+    }
+
+    private fun isSkippedRepoDir(lowerName: String): Boolean {
+        return lowerName in setOf(
+            ".git", ".github", ".vscode", ".idea", "node_modules", "docs", "doc",
+            "test", "tests", "__tests__", "scripts", "script", "tools", "tool",
+            "images", "img", "assets", "icons", "icon", "patches", "templates",
+            "src", "locales", "i18n", "meta", "licenses", "build", "ci", "bin"
+        )
+    }
+
+    private fun filterDirPriority(lowerName: String): Int = when {
+        lowerName in setOf("filters", "filter", "sections", "lists", "list", "rules", "blocklists", "blocklist", "hosts") -> 0
+        lowerName.contains("filter") || lowerName.contains("host") || lowerName.contains("adblock") ||
+            lowerName.contains("easylist") || lowerName.contains("ublock") || lowerName.contains("adguard") ||
+            lowerName.contains("block") || lowerName.contains("dns") || lowerName.contains("domain") -> 1
+        lowerName in setOf("data", "output", "public", "dist", "release", "releases", "export", "exports", "txt", "abp") -> 2
+        else -> 3
+    }
+
+    private fun rewriteToRawCodeUrl(rawUrl: String): String {
+        val ghBlob = Regex("^https?://github\\.com/([^/]+)/([^/]+)/(?:blob|raw)/([^/]+)/(.+)$", RegexOption.IGNORE_CASE)
+            .find(rawUrl)
+        if (ghBlob != null) {
+            return "https://raw.githubusercontent.com/${ghBlob.groupValues[1]}/${ghBlob.groupValues[2]}/${ghBlob.groupValues[3]}/${ghBlob.groupValues[4]}"
+        }
+        val glBlob = Regex("^https?://gitlab\\.com/(.+)/-/blob/([^/]+)/(.+)$", RegexOption.IGNORE_CASE)
+            .find(rawUrl)
+        if (glBlob != null) {
+            return "https://gitlab.com/${glBlob.groupValues[1]}/-/raw/${glBlob.groupValues[2]}/${glBlob.groupValues[3]}"
+        }
+        val cbBlob = Regex("^https?://codeberg\\.org/([^/]+)/([^/]+)/src/branch/([^/]+)/(.+)$", RegexOption.IGNORE_CASE)
+            .find(rawUrl)
+        if (cbBlob != null) {
+            return "https://codeberg.org/${cbBlob.groupValues[1]}/${cbBlob.groupValues[2]}/raw/branch/${cbBlob.groupValues[3]}/${cbBlob.groupValues[4]}"
+        }
+        return rawUrl
+    }
+
+    private fun collectDomainsFromGitHubApi(
+        startApiUrl: String,
+        maxTotal: Int,
+        domains: MutableSet<String>
+    ): Boolean {
+        val visited = HashSet<String>()
+        val queue = ArrayDeque<String>()
+        queue.add(startApiUrl)
+        val fileUrls = LinkedHashSet<String>()
+        var dirsScanned = 0
+        val maxDirs = 8
+        val maxFiles = 24
+        var sawValidResponse = false
+
+        while (queue.isNotEmpty() && dirsScanned < maxDirs && fileUrls.size < maxFiles) {
+            val apiUrl = queue.removeFirst()
+            if (!visited.add(apiUrl)) continue
+            dirsScanned++
+            val apiResp = fetchUrlBody(
+                apiUrl,
+                maxChars = 2 * 1024 * 1024,
+                acceptHeader = "application/vnd.github+json"
+            )
+            val trimmed = apiResp.body.trim()
+            if (trimmed.startsWith("{")) {
+                val obj = runCatching { JSONObject(trimmed) }.getOrNull() ?: continue
+                if (obj.optString("type") == "file") {
+                    sawValidResponse = true
+                    val dlUrl = obj.optString("download_url")
+                    if (dlUrl.startsWith("http")) fileUrls.add(dlUrl)
+                }
+                continue
+            }
+            val jsonArr = runCatching { JSONArray(trimmed) }.getOrNull() ?: continue
+            sawValidResponse = true
+            val subDirs = mutableListOf<Pair<Int, String>>()
+            val localFiles = mutableListOf<Pair<Int, String>>()
+            for (i in 0 until jsonArr.length()) {
+                val obj = jsonArr.optJSONObject(i) ?: continue
+                val type = obj.optString("type")
+                val name = obj.optString("name").lowercase()
+                if (type == "file") {
+                    val size = obj.optLong("size", 0L)
+                    if (size > 15L * 1024L * 1024L) continue
+                    val dlUrl = obj.optString("download_url")
+                    if (dlUrl.startsWith("http") && isCandidateFilterFileName(name)) {
+                        val prio = when {
+                            name.endsWith(".txt") || name.endsWith(".hosts") || name.endsWith(".list") ||
+                                name.endsWith(".abp") || name.endsWith(".filter") || name.endsWith(".filters") -> 0
+                            else -> 1
+                        }
+                        localFiles.add(prio to dlUrl)
+                    }
+                } else if (type == "dir" && !isSkippedRepoDir(name)) {
+                    val subApiUrl = obj.optString("url")
+                    if (subApiUrl.startsWith("https://api.github.com/")) {
+                        subDirs.add(filterDirPriority(name) to subApiUrl)
+                    }
+                }
+            }
+            localFiles.sortedBy { it.first }.forEach { (_, u) ->
+                if (fileUrls.size < maxFiles) fileUrls.add(u)
+            }
+            subDirs.sortedBy { it.first }.forEach { (_, dirApi) ->
+                if (!visited.contains(dirApi)) queue.add(dirApi)
+            }
+        }
+
+        for (fUrl in fileUrls.take(maxFiles)) {
+            if (domains.size >= maxTotal) break
+            runCatching {
+                val body = fetchUrlBody(fUrl).body
+                domains.addAll(AdBlockerEngine.parseFilterList(body, maxTotal - domains.size))
+            }
+        }
+        return sawValidResponse
+    }
+
+    private fun resolveFilterDomainsFlexible(cleanUrl: String): Set<String> {
+        val domains = HashSet<String>()
+        val maxTotal = 150_000
+        val noFragOrQuery = cleanUrl.substringBefore('#').substringBefore('?').trimEnd('/')
+
+        // 0. GitHub Gist URL: https://gist.github.com/{user}/{gistId} or /{gistId}
+        val gistMatch = Regex("^https?://gist\\.github\\.com/(?:[^/]+/)?([0-9a-fA-F]{16,})$", RegexOption.IGNORE_CASE)
+            .find(noFragOrQuery)
+        if (gistMatch != null) {
+            val gistId = gistMatch.groupValues[1]
+            val apiResp = fetchUrlBody(
+                "https://api.github.com/gists/$gistId",
+                maxChars = 2 * 1024 * 1024,
+                acceptHeader = "application/vnd.github+json"
+            )
+            val root = runCatching { JSONObject(apiResp.body) }.getOrNull()
+                ?: error("Gist içeriği okunamadı")
+            val filesObj = root.optJSONObject("files")
+            if (filesObj != null) {
+                val keys = filesObj.keys()
+                while (keys.hasNext() && domains.size < maxTotal) {
+                    val key = keys.next()
+                    val fileObj = filesObj.optJSONObject(key) ?: continue
+                    val rawUrl = fileObj.optString("raw_url")
+                    if (rawUrl.startsWith("http") && !key.lowercase().endsWith(".md")) {
+                        runCatching {
+                            val body = fetchUrlBody(rawUrl).body
+                            domains.addAll(AdBlockerEngine.parseFilterList(body, maxTotal - domains.size))
+                        }
+                    }
+                }
+            }
+            if (domains.isNotEmpty()) return domains
+        }
+
+        // 1. Direct raw rewrite for GitHub blob/raw, GitLab blob, Codeberg src URLs
+        val rewritten = rewriteToRawCodeUrl(noFragOrQuery)
+        if (rewritten != noFragOrQuery) {
+            val body = fetchUrlBody(rewritten).body
+            domains.addAll(AdBlockerEngine.parseFilterList(body, maxTotal))
+            if (domains.isNotEmpty()) return domains
+        }
+
+        // 2. GitHub directory tree URL: https://github.com/{owner}/{repo}/tree/{branch}/{path...}
+        //    Handles nested subdirectories, single files pointed to via /tree/, and rate-limit fallback.
+        val ghTreeMatch = Regex("^https?://github\\.com/([^/]+)/([^/]+)/tree/([^/]+)(?:/(.*))?$", RegexOption.IGNORE_CASE)
+            .find(noFragOrQuery)
+        if (ghTreeMatch != null) {
+            val owner = ghTreeMatch.groupValues[1]
+            val repo = ghTreeMatch.groupValues[2].removeSuffix(".git")
+            val branch = ghTreeMatch.groupValues[3]
+            val subPath = ghTreeMatch.groupValues[4].trim('/')
+            val encodedPath = if (subPath.isEmpty()) "" else "/" + subPath.split('/').joinToString("/") { Uri.encode(it) }
+            val apiUrl = "https://api.github.com/repos/$owner/$repo/contents$encodedPath?ref=${Uri.encode(branch)}"
+            val apiResult = runCatching { collectDomainsFromGitHubApi(apiUrl, maxTotal, domains) }
+            if (domains.isNotEmpty()) return domains
+            if (apiResult.isFailure && apiResult.exceptionOrNull()?.message?.contains("403") == true) {
+                throw apiResult.exceptionOrNull()!!
+            }
+        }
+
+        // 3. Bare GitHub repository root URL: https://github.com/{owner}/{repo}
+        val ghRepoMatch = Regex("^https?://github\\.com/([^/]+)/([^/]+)$", RegexOption.IGNORE_CASE)
+            .find(noFragOrQuery)
+        if (ghRepoMatch != null) {
+            val owner = ghRepoMatch.groupValues[1]
+            val repo = ghRepoMatch.groupValues[2].removeSuffix(".git")
+            val reserved = setOf("features", "topics", "orgs", "marketplace", "explore", "settings", "notifications", "login", "signup", "sponsors")
+            if (!reserved.contains(owner.lowercase())) {
+                val apiUrl = "https://api.github.com/repos/$owner/$repo/contents"
+                val apiResult = runCatching { collectDomainsFromGitHubApi(apiUrl, maxTotal, domains) }
+                if (domains.isNotEmpty()) return domains
+                if (apiResult.isFailure && apiResult.exceptionOrNull()?.message?.contains("403") == true) {
+                    throw apiResult.exceptionOrNull()!!
+                }
+            }
+        }
+
+        // 4. Direct fetch — inspect whether response is raw list or HTML index page (e.g. easylist.to, GitHub HTML fallback)
+        val fetched = fetchUrlBody(cleanUrl)
+        val headSample = fetched.body.take(1024).lowercase()
+        val looksLikeHtml = fetched.contentType.contains("text/html") ||
+            headSample.contains("<!doctype html") ||
+            headSample.contains("<html") ||
+            headSample.contains("<head")
+
+        if (!looksLikeHtml) {
+            domains.addAll(AdBlockerEngine.parseFilterList(fetched.body, maxTotal))
+            if (domains.isNotEmpty()) return domains
+        } else {
+            val baseUrl = URL(cleanUrl)
+            val hrefRegex = Regex("""href\s*=\s*["']([^"'#]+)["']""", RegexOption.IGNORE_CASE)
+            val candidates = LinkedHashSet<String>()
+            val fallbackCandidates = LinkedHashSet<String>()
+            hrefRegex.findAll(fetched.body).forEach { m ->
+                val rawHref = m.groupValues[1].trim()
+                if (rawHref.isEmpty() || rawHref.startsWith("mailto:") || rawHref.startsWith("javascript:")) return@forEach
+                val absOriginal = runCatching { URL(baseUrl, rawHref).toString() }.getOrNull() ?: return@forEach
+                val abs = rewriteToRawCodeUrl(absOriginal)
+                val lower = abs.lowercase()
+                val fileName = lower.substringBefore('?').substringAfterLast('/')
+                when {
+                    abs.contains("raw.githubusercontent.com") ||
+                        lower.contains("/-/raw/") ||
+                        lower.contains("/raw/branch/") ||
+                        lower.contains(".txt?") || lower.contains("abp?") ||
+                        isCandidateFilterFileName(fileName) && (lower.contains('.') && fileName.contains('.')) -> {
+                        if (!lower.endsWith(".css") && !lower.endsWith(".js") && !lower.endsWith(".png") &&
+                            !lower.endsWith(".svg") && !lower.endsWith(".ico") && !lower.endsWith(".html") &&
+                            !lower.endsWith(".md") && !lower.endsWith(".json")
+                        ) {
+                            candidates.add(abs)
+                        }
+                    }
+                    lower.contains("easylist") || lower.contains("easyprivacy") ||
+                        lower.contains("fanboy") || lower.contains("filter") ||
+                        lower.contains("ublock") || lower.contains("hosts") || lower.contains("adblock") -> {
+                        if (lower.startsWith("http") && !lower.endsWith(".css") && !lower.endsWith(".js") &&
+                            !lower.endsWith(".png") && !lower.endsWith(".svg") && !lower.endsWith(".ico")
+                        ) {
+                            fallbackCandidates.add(abs)
+                        }
+                    }
+                }
+            }
+            val orderedLinks = (candidates + fallbackCandidates).take(16)
+            for (link in orderedLinks) {
+                if (domains.size >= maxTotal) break
+                runCatching {
+                    val sub = fetchUrlBody(link)
+                    val subHead = sub.body.take(512).lowercase()
+                    val subIsHtml = sub.contentType.contains("text/html") || subHead.contains("<!doctype html") || subHead.contains("<html")
+                    if (!subIsHtml) {
+                        domains.addAll(AdBlockerEngine.parseFilterList(sub.body, maxTotal - domains.size))
+                    }
+                }
+            }
+            if (domains.isNotEmpty()) return domains
+        }
+        if (noFragOrQuery.contains("github.com/", ignoreCase = true)) {
+            error("Bu GitHub bağlantısında geçerli filtre dosyası bulunamadı")
+        }
+        return domains
+    }
+
     suspend fun addOrRefreshAdBlockProvider(
         rawUrl: String,
         customName: String? = null,
@@ -430,34 +898,7 @@ class XopenerRepository(context: Context) {
                 error("Geçerli bir http/https liste adresi girin")
             }
 
-            val conn = (URL(cleanUrl).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 10_000
-                readTimeout = 15_000
-                instanceFollowRedirects = true
-                setRequestProperty("User-Agent", "Mozilla/5.0 XopenerBrowser")
-            }
-            val text = try {
-                val code = conn.responseCode
-                if (code !in 200..299) {
-                    error("HTTP $code")
-                }
-                conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { reader ->
-                    val sb = StringBuilder()
-                    val buf = CharArray(8192)
-                    val maxChars = 10 * 1024 * 1024
-                    while (sb.length < maxChars) {
-                        val read = reader.read(buf)
-                        if (read <= 0) break
-                        sb.append(buf, 0, read)
-                    }
-                    sb.toString()
-                }
-            } finally {
-                conn.disconnect()
-            }
-
-            val domains = AdBlockerEngine.parseFilterList(text)
+            val domains = resolveFilterDomainsFlexible(cleanUrl)
             if (domains.isEmpty()) {
                 error("Listede geçerli alan adı bulunamadı")
             }
@@ -468,14 +909,15 @@ class XopenerRepository(context: Context) {
             val outFile = File(providersDir, "$id.txt")
             outFile.writeText(domains.joinToString("\n"), StandardCharsets.UTF_8)
 
+            val prev = _adBlockProviders.value.firstOrNull { it.id == id }
             val updatedProvider = AdBlockProvider(
                 id = id,
                 name = derivedName,
                 url = cleanUrl,
-                enabled = true,
+                enabled = prev?.enabled ?: true,
                 domainCount = domains.size,
                 lastUpdatedAt = System.currentTimeMillis(),
-                isBuiltIn = false
+                isBuiltIn = prev?.isBuiltIn ?: (id == BUILTIN_UBLOCK_ID)
             )
             val nextList = _adBlockProviders.value.toMutableList()
             val idx = nextList.indexOfFirst { it.id == id || it.url.equals(cleanUrl, ignoreCase = true) }
@@ -511,6 +953,7 @@ class XopenerRepository(context: Context) {
             .putBoolean(KEY_ADBLOCK_COSMETIC, settings.cosmeticEnabled)
             .putBoolean(KEY_ADBLOCK_POPUP, settings.popupBlockEnabled)
             .putStringSet(KEY_ADBLOCK_WHITELIST, settings.whitelistedHosts)
+            .putStringSet(KEY_ADBLOCK_ALLOWED_HOSTS, settings.allowedResourceHosts)
             .apply()
         _adBlockSettings.value = settings
     }
@@ -1005,12 +1448,18 @@ class XopenerRepository(context: Context) {
             put("hideVideoDetector", _hideVideoDetector.value)
             put("hideVideoPlayer", _hideVideoPlayer.value)
             put("hideAllMode", _hideAllMode.value)
+            put("blockAutoNewTabs", _blockAutoNewTabs.value)
+            put("dynamicTabWidth", _dynamicTabWidth.value)
+            put("accentColorHex", _accentColorHex.value)
             if (prefs.contains(KEY_PREV_PAUSE_HISTORY)) {
                 put("prevPauseHistory", prefs.getBoolean(KEY_PREV_PAUSE_HISTORY, false))
             }
             put("askBeforeDownload", _askBeforeDownload.value)
             put("defaultDownloadFolderName", _defaultDownloadFolderName.value)
             _defaultDownloadTreeUri.value?.let { put("defaultDownloadTreeUri", it) }
+            put("videoPlayerFolderName", _videoPlayerFolderName.value)
+            _videoPlayerFolderUri.value?.let { put("videoPlayerFolderUri", it) }
+            put("uBlockSeeded", prefs.getBoolean(KEY_UBLOCK_SEEDED, false))
             getLastBookmarkCatalogId()?.let { put("lastBookmarkCatalogId", it) }
             put("totalBlocked", getTotalBlockedPersisted())
         }
@@ -1018,6 +1467,9 @@ class XopenerRepository(context: Context) {
         val adSettings = _adBlockSettings.value
         val whitelistArr = JSONArray().apply {
             adSettings.whitelistedHosts.forEach { put(it) }
+        }
+        val allowedHostsArr = JSONArray().apply {
+            adSettings.allowedResourceHosts.forEach { put(it) }
         }
         val providersArr = JSONArray()
         _adBlockProviders.value.forEach { provider ->
@@ -1033,6 +1485,7 @@ class XopenerRepository(context: Context) {
                     put("enabled", provider.enabled)
                     put("domainCount", provider.domainCount)
                     put("lastUpdatedAt", provider.lastUpdatedAt)
+                    put("isBuiltIn", provider.isBuiltIn)
                     put("domainsText", domainsText)
                 }
             )
@@ -1042,6 +1495,7 @@ class XopenerRepository(context: Context) {
             put("cosmeticEnabled", adSettings.cosmeticEnabled)
             put("popupBlockEnabled", adSettings.popupBlockEnabled)
             put("whitelistedHosts", whitelistArr)
+            put("allowedResourceHosts", allowedHostsArr)
             put("providers", providersArr)
         }
 
@@ -1049,6 +1503,22 @@ class XopenerRepository(context: Context) {
         prefs.all.forEach { (key, value) ->
             if (key.startsWith(KEY_SITE_PERM_PREFIX) && value is String) {
                 sitePermsObj.put(key.removePrefix(KEY_SITE_PERM_PREFIX), value)
+            }
+        }
+
+        val siteVpnObj = JSONObject()
+        _siteVpnModes.value.forEach { (host, mode) ->
+            if (mode != SiteVpnMode.AUTO) siteVpnObj.put(host, mode.storageValue)
+        }
+
+        val watchedVideosObj = JSONObject()
+        prefs.all.forEach { (key, value) ->
+            if (key.startsWith(KEY_WATCHED_VIDEOS_PREFIX) && value is Set<*>) {
+                val arr = JSONArray()
+                value.filterIsInstance<String>().forEach { arr.put(it) }
+                if (arr.length() > 0) {
+                    watchedVideosObj.put(key.removePrefix(KEY_WATCHED_VIDEOS_PREFIX), arr)
+                }
             }
         }
 
@@ -1061,6 +1531,13 @@ class XopenerRepository(context: Context) {
             put("general", general)
             put("adBlock", adBlockObj)
             put("sitePermissions", sitePermsObj)
+            put("siteVpnModes", siteVpnObj)
+            put("watchedVideos", watchedVideosObj)
+            if (_rememberSession.value && !_hideAllMode.value) {
+                prefs.getString(KEY_SAVED_SESSION_JSON, null)?.takeIf { it.isNotBlank() }?.let {
+                    put("savedSessionJson", it)
+                }
+            }
             put("bookmarks", bookmarksObj)
         }
     }
@@ -1125,6 +1602,24 @@ class XopenerRepository(context: Context) {
                 editor.putBoolean(KEY_HIDE_ALL_MODE, v)
                 _hideAllMode.value = v
             }
+            if (g.has("blockAutoNewTabs")) {
+                val v = g.optBoolean("blockAutoNewTabs", true)
+                editor.putBoolean(KEY_BLOCK_AUTO_NEW_TABS, v)
+                _blockAutoNewTabs.value = v
+            }
+            if (g.has("dynamicTabWidth")) {
+                val v = g.optBoolean("dynamicTabWidth", true)
+                editor.putBoolean(KEY_DYNAMIC_TAB_WIDTH, v)
+                _dynamicTabWidth.value = v
+            }
+            if (g.has("accentColorHex")) {
+                val raw = g.optString("accentColorHex", "#EF4444").trim().uppercase()
+                val normalized = if (raw.startsWith("#")) raw else "#$raw"
+                if (Regex("^#[0-9A-F]{6}$").matches(normalized)) {
+                    editor.putString(KEY_ACCENT_COLOR_HEX, normalized)
+                    _accentColorHex.value = normalized
+                }
+            }
             if (g.has("askBeforeDownload")) {
                 val v = g.optBoolean("askBeforeDownload", true)
                 editor.putBoolean(KEY_ASK_BEFORE_DOWNLOAD, v)
@@ -1136,6 +1631,9 @@ class XopenerRepository(context: Context) {
             }
             if (g.has("totalBlocked")) {
                 editor.putLong(KEY_TOTAL_BLOCKED, g.optLong("totalBlocked", 0L).coerceAtLeast(0L))
+            }
+            if (g.has("uBlockSeeded")) {
+                editor.putBoolean(KEY_UBLOCK_SEEDED, g.optBoolean("uBlockSeeded", true))
             }
             // Only keep a restored custom SAF download folder URI if the OS still grants persisted access
             val treeUriStr = g.optString("defaultDownloadTreeUri").trim()
@@ -1154,6 +1652,22 @@ class XopenerRepository(context: Context) {
                     _defaultDownloadFolderName.value = folderName
                 }
             }
+            val videoTreeUriStr = g.optString("videoPlayerFolderUri").trim()
+            if (videoTreeUriStr.isNotEmpty()) {
+                val hasReadPerm = runCatching {
+                    val target = Uri.parse(videoTreeUriStr)
+                    appContext.contentResolver.persistedUriPermissions.any {
+                        it.uri == target && it.isReadPermission
+                    }
+                }.getOrDefault(false)
+                if (hasReadPerm) {
+                    val folderName = g.optString("videoPlayerFolderName", "")
+                    editor.putString(KEY_VIDEO_PLAYER_FOLDER_URI, videoTreeUriStr)
+                    editor.putString(KEY_VIDEO_PLAYER_FOLDER_NAME, folderName)
+                    _videoPlayerFolderUri.value = videoTreeUriStr
+                    _videoPlayerFolderName.value = folderName
+                }
+            }
         }
 
         root.optJSONObject("adBlock")?.let { ab ->
@@ -1164,16 +1678,25 @@ class XopenerRepository(context: Context) {
                     if (host.isNotEmpty()) whitelist.add(host)
                 }
             }
+            val allowedResources = HashSet<String>()
+            ab.optJSONArray("allowedResourceHosts")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val host = arr.optString(i).trim()
+                    if (host.isNotEmpty()) allowedResources.add(host)
+                }
+            }
             val settings = AdBlockSettings(
                 enabled = ab.optBoolean("enabled", true),
                 cosmeticEnabled = ab.optBoolean("cosmeticEnabled", true),
                 popupBlockEnabled = ab.optBoolean("popupBlockEnabled", true),
-                whitelistedHosts = whitelist
+                whitelistedHosts = whitelist,
+                allowedResourceHosts = allowedResources
             )
             editor.putBoolean(KEY_ADBLOCK_ENABLED, settings.enabled)
                 .putBoolean(KEY_ADBLOCK_COSMETIC, settings.cosmeticEnabled)
                 .putBoolean(KEY_ADBLOCK_POPUP, settings.popupBlockEnabled)
                 .putStringSet(KEY_ADBLOCK_WHITELIST, settings.whitelistedHosts)
+                .putStringSet(KEY_ADBLOCK_ALLOWED_HOSTS, settings.allowedResourceHosts)
             _adBlockSettings.value = settings
 
             ab.optJSONArray("providers")?.let { arr ->
@@ -1207,7 +1730,7 @@ class XopenerRepository(context: Context) {
                             enabled = o.optBoolean("enabled", true),
                             domainCount = count,
                             lastUpdatedAt = o.optLong("lastUpdatedAt", 0L),
-                            isBuiltIn = false
+                            isBuiltIn = o.optBoolean("isBuiltIn", safeId == BUILTIN_UBLOCK_ID)
                         )
                     )
                 }
@@ -1226,10 +1749,12 @@ class XopenerRepository(context: Context) {
                             put("enabled", p.enabled)
                             put("domainCount", p.domainCount)
                             put("lastUpdatedAt", p.lastUpdatedAt)
+                            put("isBuiltIn", p.isBuiltIn)
                         }
                     )
                 }
                 editor.putString(KEY_ADBLOCK_PROVIDERS, pArr.toString())
+                editor.putBoolean(KEY_UBLOCK_SEEDED, true)
             }
         }
 
@@ -1248,6 +1773,43 @@ class XopenerRepository(context: Context) {
                     editor.putString("$KEY_SITE_PERM_PREFIX$suffix", value)
                 }
             }
+        }
+
+        root.optJSONObject("siteVpnModes")?.let { sv ->
+            prefs.all.keys.filter { it.startsWith(KEY_SITE_VPN_PREFIX) }.forEach { k -> editor.remove(k) }
+            val restored = HashMap<String, SiteVpnMode>()
+            val keys = sv.keys()
+            while (keys.hasNext()) {
+                val host = keys.next()
+                val mode = SiteVpnMode.fromStorage(sv.optString(host))
+                if (host.isNotBlank() && mode != SiteVpnMode.AUTO) {
+                    editor.putString("$KEY_SITE_VPN_PREFIX$host", mode.storageValue)
+                    restored[host] = mode
+                }
+            }
+            _siteVpnModes.value = restored
+        }
+
+        root.optJSONObject("watchedVideos")?.let { wv ->
+            prefs.all.keys.filter { it.startsWith(KEY_WATCHED_VIDEOS_PREFIX) }.forEach { k -> editor.remove(k) }
+            val keys = wv.keys()
+            while (keys.hasNext()) {
+                val suffix = keys.next()
+                val arr = wv.optJSONArray(suffix) ?: continue
+                val set = HashSet<String>()
+                for (i in 0 until arr.length()) {
+                    val item = arr.optString(i).trim()
+                    if (item.isNotEmpty()) set.add(item)
+                }
+                if (set.isNotEmpty()) {
+                    editor.putStringSet("$KEY_WATCHED_VIDEOS_PREFIX$suffix", set)
+                }
+            }
+        }
+
+        val restoredSessionJson = root.optString("savedSessionJson", "").trim()
+        if (restoredSessionJson.isNotEmpty() && _rememberSession.value && !_hideAllMode.value) {
+            editor.putString(KEY_SAVED_SESSION_JSON, restoredSessionJson)
         }
 
         editor.apply()
@@ -1307,14 +1869,34 @@ class XopenerRepository(context: Context) {
         private const val KEY_ADBLOCK_COSMETIC = "adblock_cosmetic"
         private const val KEY_ADBLOCK_POPUP = "adblock_popup"
         private const val KEY_ADBLOCK_WHITELIST = "adblock_whitelist"
+        private const val KEY_ADBLOCK_ALLOWED_HOSTS = "adblock_allowed_hosts"
         private const val KEY_ADBLOCK_PROVIDERS = "adblock_providers_json"
+        private const val KEY_ADBLOCK_FILTER_VERSION = "adblock_filter_parser_version"
+        private const val CURRENT_FILTER_PARSER_VERSION = 2
         private const val KEY_TOTAL_BLOCKED = "adblock_total_blocked"
         private const val KEY_HISTORY_JSON = "browsing_history_json"
         private const val KEY_LAST_BOOKMARK_CATALOG_ID = "last_bookmark_catalog_id"
         private const val KEY_SITE_PERM_PREFIX = "site_perm_"
+        private const val KEY_SITE_VPN_PREFIX = "site_vpn_mode_"
+        private const val KEY_BLOCK_AUTO_NEW_TABS = "block_auto_new_tabs"
+        private const val KEY_DYNAMIC_TAB_WIDTH = "dynamic_tab_width"
+        private const val KEY_ACCENT_COLOR_HEX = "theme_accent_color_hex"
+        private const val KEY_UBLOCK_SEEDED = "builtin_ublock_seeded"
+        const val BUILTIN_UBLOCK_ID = "builtin_ublock"
+        const val BUILTIN_UBLOCK_URL = "https://ublockorigin.github.io/uAssets/filters/filters.txt"
         private const val MAX_HISTORY_ITEMS = 200
 
         val PRESET_FILTER_LISTS = listOf(
+            PresetFilterList(
+                name = "uBlock Origin",
+                url = BUILTIN_UBLOCK_URL,
+                description = "uBlock ana reklam listesi"
+            ),
+            PresetFilterList(
+                name = "AdGuard Türkçe",
+                url = "https://github.com/AdguardTeam/AdguardFilters/tree/master/TurkishFilter/sections",
+                description = "Türkçe site filtreleri"
+            ),
             PresetFilterList(
                 name = "AdGuard DNS",
                 url = "https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt",
@@ -1323,22 +1905,22 @@ class XopenerRepository(context: Context) {
             PresetFilterList(
                 name = "OISD Small",
                 url = "https://small.oisd.nl/",
-                description = "Hafif ve hızlı genel liste"
+                description = "Hafif genel liste"
             ),
             PresetFilterList(
                 name = "StevenBlack Hosts",
                 url = "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts",
-                description = "Kapsamlı hosts engelleme"
+                description = "Kapsamlı hosts listesi"
             ),
             PresetFilterList(
                 name = "EasyList",
-                url = "https://easylist.to/easylist/easylist.txt",
+                url = "https://easylist.to/",
                 description = "Standart web reklamları"
             ),
             PresetFilterList(
                 name = "EasyPrivacy",
                 url = "https://easylist.to/easylist/easyprivacy.txt",
-                description = "Gizlilik ve izleyici engelleme"
+                description = "İzleyici engelleme"
             )
         )
     }

@@ -315,15 +315,15 @@ private fun DownloadItemCard(
     onRetry: () -> Unit,
     onDelete: () -> Unit
 ) {
-    val (icon, badgeLabel, accentColor) = remember(record.mimeType, record.streamType, record.fileName) {
+    val (icon, accentColor) = remember(record.mimeType, record.streamType, record.fileName) {
         when {
-            record.streamType == MediaStreamType.HLS -> Triple(Icons.Rounded.VideoLibrary, "HLS", Color(0xFF38BDF8))
-            record.streamType == MediaStreamType.DASH -> Triple(Icons.Rounded.VideoLibrary, "DASH", Color(0xFFA78BFA))
+            record.streamType == MediaStreamType.HLS -> Icons.Rounded.VideoLibrary to Color(0xFF38BDF8)
+            record.streamType == MediaStreamType.DASH -> Icons.Rounded.VideoLibrary to Color(0xFFA78BFA)
             record.streamType == MediaStreamType.MP4 || record.mimeType.startsWith("video/") ->
-                Triple(Icons.Rounded.Movie, "MP4", Color(0xFF4ADE80))
-            record.mimeType.startsWith("image/") -> Triple(Icons.Rounded.Image, "IMG", Color(0xFFFBBF24))
-            record.mimeType.contains("html") -> Triple(Icons.Rounded.Description, "HTML", Color(0xFFFB7185))
-            else -> Triple(Icons.Rounded.Description, "FILE", Color(0xFF94A3B8))
+                Icons.Rounded.Movie to Color(0xFF4ADE80)
+            record.mimeType.startsWith("image/") -> Icons.Rounded.Image to Color(0xFFFBBF24)
+            record.mimeType.contains("html") -> Icons.Rounded.Description to Color(0xFFFB7185)
+            else -> Icons.Rounded.Description to Color(0xFF94A3B8)
         }
     }
 
@@ -335,11 +335,11 @@ private fun DownloadItemCard(
         DownloadStatus.FAILED -> stringResource(R.string.downloads_status_failed)
     }
 
-    val sizeSummary = remember(record.bytesDownloaded, record.totalBytes, record.progressPercent, record.status) {
+    val sizeSummary = remember(record.bytesDownloaded, record.totalBytes, record.status) {
         val dl = formatBytes(record.bytesDownloaded)
         when {
             record.status == DownloadStatus.COMPLETED && record.bytesDownloaded > 0L -> dl
-            record.totalBytes > 0L -> "$dl / ${formatBytes(record.totalBytes)} (${record.progressPercent}%)"
+            record.totalBytes > 0L -> "$dl / ${formatBytes(record.totalBytes)}"
             record.bytesDownloaded > 0L -> dl
             else -> ""
         }
@@ -393,33 +393,14 @@ private fun DownloadItemCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Surface(
-                            shape = RoundedCornerShape(5.dp),
-                            color = accentColor.copy(alpha = 0.18f)
-                        ) {
-                            Text(
-                                text = if (record.backend == DownloadBackend.MEDIA3) "$badgeLabel · M3" else badgeLabel,
-                                color = accentColor,
-                                style = MaterialTheme.typography.labelSmall.copy(
-                                    fontWeight = FontWeight.Bold,
-                                    fontSize = 10.sp
-                                ),
-                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
-                            )
-                        }
-                        Text(
-                            text = if (sizeSummary.isNotEmpty()) "$statusText · $sizeSummary" else statusText,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (isFailed) MaterialTheme.colorScheme.error
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+                    Text(
+                        text = if (sizeSummary.isNotEmpty()) "$statusText · $sizeSummary" else statusText,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isFailed) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
 
@@ -463,7 +444,7 @@ private fun DownloadItemCard(
                             )
                         )
                     }
-                    if (record.backend == DownloadBackend.DOWNLOAD_MANAGER) {
+                    if (record.backend != DownloadBackend.MEDIA3) {
                         IconButton(onClick = onShare) {
                             Icon(
                                 imageVector = Icons.Rounded.Share,
@@ -473,8 +454,11 @@ private fun DownloadItemCard(
                         }
                     }
                 }
-                if (isActive && record.backend == DownloadBackend.MEDIA3) {
-                    IconButton(onClick = onPause) {
+                if (isActive) {
+                    IconButton(
+                        onClick = onPause,
+                        modifier = Modifier.testTag("download_pause_${record.id}")
+                    ) {
                         Icon(
                             imageVector = Icons.Rounded.Pause,
                             contentDescription = stringResource(R.string.downloads_action_pause),
@@ -482,8 +466,11 @@ private fun DownloadItemCard(
                         )
                     }
                 }
-                if (isPaused && record.backend == DownloadBackend.MEDIA3) {
-                    IconButton(onClick = onResume) {
+                if (isPaused) {
+                    IconButton(
+                        onClick = onResume,
+                        modifier = Modifier.testTag("download_resume_${record.id}")
+                    ) {
                         Icon(
                             imageVector = Icons.Rounded.PlayArrow,
                             contentDescription = stringResource(R.string.downloads_action_resume),

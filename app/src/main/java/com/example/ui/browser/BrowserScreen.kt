@@ -27,6 +27,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -132,6 +133,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -146,6 +148,7 @@ import com.example.R
 import com.example.data.BrowserTab
 import com.example.data.SiteDataManager
 import com.example.data.SitePermissionType
+import com.example.data.SiteVpnMode
 import com.example.downloads.DownloadStatus
 import com.example.vpn.VpnConnectionState
 import kotlinx.coroutines.delay
@@ -194,6 +197,10 @@ fun BrowserScreen(
     val rememberSession by viewModel.rememberSession.collectAsStateWithLifecycle()
     val pauseHistory by viewModel.pauseHistory.collectAsStateWithLifecycle()
     val autoUpdateProviders by viewModel.autoUpdateProviders.collectAsStateWithLifecycle()
+    val blockAutoNewTabs by viewModel.blockAutoNewTabs.collectAsStateWithLifecycle()
+    val dynamicTabWidth by viewModel.dynamicTabWidth.collectAsStateWithLifecycle()
+    val accentColorHex by viewModel.accentColorHex.collectAsStateWithLifecycle()
+    val siteVpnModes by viewModel.siteVpnModes.collectAsStateWithLifecycle()
     val canUndoClosedTab by viewModel.canUndoClosedTab.collectAsStateWithLifecycle()
     val adBlockSettings by viewModel.adBlockSettings.collectAsStateWithLifecycle()
     val adBlockProviders by viewModel.adBlockProviders.collectAsStateWithLifecycle()
@@ -280,17 +287,28 @@ fun BrowserScreen(
     var fullscreenOrientationHint by remember { mutableStateOf("auto") }
     var jsLockActive by remember { mutableStateOf(false) }
     var jsLockTabId by remember { mutableStateOf<String?>(null) }
+    var pseudoFullscreenActive by remember { mutableStateOf(false) }
+    var pseudoFullscreenTabId by remember { mutableStateOf<String?>(null) }
     var previousOrientation by remember { mutableIntStateOf(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED) }
     var wasInFullscreen by remember { mutableStateOf(false) }
 
     val exitFullscreen: () -> Unit = {
         val cb = fullscreenCallback
+        val pfsTabId = pseudoFullscreenTabId
         fullscreenView = null
         fullscreenCallback = null
         fullscreenTabId = null
         fullscreenOrientationHint = "auto"
         jsLockActive = false
         jsLockTabId = null
+        pseudoFullscreenActive = false
+        pseudoFullscreenTabId = null
+        if (pfsTabId != null) {
+            webViews[pfsTabId]?.evaluateJavascript(
+                "window.__xopExitPseudoFullscreen && window.__xopExitPseudoFullscreen();",
+                null
+            )
+        }
         runCatching { cb?.onCustomViewHidden() }
     }
 
@@ -319,6 +337,11 @@ fun BrowserScreen(
         if (jsLockTabId != null && jsLockTabId != activeTab.id) {
             jsLockActive = false
             jsLockTabId = null
+            fullscreenOrientationHint = "auto"
+        }
+        if (pseudoFullscreenTabId != null && pseudoFullscreenTabId != activeTab.id) {
+            pseudoFullscreenActive = false
+            pseudoFullscreenTabId = null
             fullscreenOrientationHint = "auto"
         }
         clearOmniboxFocus()
@@ -452,8 +475,8 @@ fun BrowserScreen(
         }
     }
 
-    // Exit fullscreen / JS orientation lock automatically if the tab is closed or switched away
-    LaunchedEffect(fullscreenTabId, jsLockTabId, tabs, activeTabId) {
+    // Exit fullscreen / JS orientation lock / pseudo-fullscreen automatically if the tab is closed or switched away
+    LaunchedEffect(fullscreenTabId, jsLockTabId, pseudoFullscreenTabId, tabs, activeTabId) {
         val fsId = fullscreenTabId
         if (fsId != null && (tabs.none { it.id == fsId } || activeTabId != fsId)) {
             exitFullscreen()
@@ -462,6 +485,14 @@ fun BrowserScreen(
         if (lockId != null && (tabs.none { it.id == lockId } || activeTabId != lockId)) {
             jsLockActive = false
             jsLockTabId = null
+            if (fullscreenView == null && !pseudoFullscreenActive) {
+                fullscreenOrientationHint = "auto"
+            }
+        }
+        val pfsId = pseudoFullscreenTabId
+        if (pfsId != null && (tabs.none { it.id == pfsId } || activeTabId != pfsId)) {
+            pseudoFullscreenActive = false
+            pseudoFullscreenTabId = null
             if (fullscreenView == null) {
                 fullscreenOrientationHint = "auto"
             }
@@ -469,7 +500,7 @@ fun BrowserScreen(
     }
 
     // Hide system bars, apply video aspect-ratio / JS orientation lock, and keep screen awake during fullscreen
-    val inFullscreen = fullscreenView != null
+    val inFullscreen = fullscreenView != null || pseudoFullscreenActive
     val shouldManageOrientation = inFullscreen || jsLockActive
     LaunchedEffect(shouldManageOrientation, fullscreenOrientationHint) {
         val act = activity ?: return@LaunchedEffect
@@ -484,11 +515,8 @@ fun BrowserScreen(
             controller.systemBarsBehavior =
                 WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             controller.hide(WindowInsetsCompat.Type.systemBars())
-            act.requestedOrientation = when (fullscreenOrientationHint) {
-                "landscape" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                "portrait" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-                else -> ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
-            }
+            // Respect user's current orientation & system auto-rotate instead of forcing landscape
+            act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_USER
         } else if (wasInFullscreen) {
             wasInFullscreen = false
             window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -514,12 +542,12 @@ fun BrowserScreen(
         }
     }
 
-    BackHandler(enabled = fullscreenView != null || jsLockActive) {
+    BackHandler(enabled = fullscreenView != null || pseudoFullscreenActive || jsLockActive) {
         exitFullscreen()
     }
 
     BackHandler(
-        enabled = fullscreenView == null && !jsLockActive && !showSettingsScreen &&
+        enabled = fullscreenView == null && !pseudoFullscreenActive && !jsLockActive && !showSettingsScreen &&
             !showHiddenPrivacyScreen && !showDownloadsScreen && localViewerTarget == null && !videoPlayerActive &&
             (activeTab.canGoBack || !activeTab.isHome)
     ) {
@@ -557,6 +585,7 @@ fun BrowserScreen(
             }
         },
         bottomBar = {
+            if (!pseudoFullscreenActive) {
             OperaBottomDock(
                 tabs = tabs,
                 activeTab = activeTab,
@@ -574,6 +603,7 @@ fun BrowserScreen(
                 hideAllMode = hideAllMode,
                 hideVideoPlayer = effectiveHideVideoPlayer,
                 videoPlayerActive = videoPlayerActive,
+                dynamicTabWidth = dynamicTabWidth,
                 onSelectTab = {
                     clearOmniboxFocus()
                     viewModel.closeVideoPlayerTab()
@@ -694,41 +724,42 @@ fun BrowserScreen(
                 onShareUrl = {
                     showOverflowMenu = false
                     if (!activeTab.isHome && !activeTab.isNewTab) {
-                        val send = Intent(Intent.ACTION_SEND).apply {
-                            type = "text/plain"
-                            putExtra(Intent.EXTRA_SUBJECT, activeTab.title)
-                            putExtra(Intent.EXTRA_TEXT, activeTab.url)
-                        }
-                        context.startActivity(Intent.createChooser(send, activeTab.title))
-                    }
-                },
-                onOpenExternal = {
-                    showOverflowMenu = false
-                    if (!activeTab.isHome && !activeTab.isNewTab) {
                         runCatching {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(activeTab.url)))
+                            val send = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_SUBJECT, activeTab.title)
+                                putExtra(Intent.EXTRA_TEXT, activeTab.url)
+                            }
+                            val chooser = Intent.createChooser(send, context.getString(R.string.menu_share)).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            context.startActivity(chooser)
                         }
                     }
-                },
-                onClearCache = {
-                    showOverflowMenu = false
-                    viewModel.clearCache()
                 }
             )
+        }
         }
     ) { innerPadding ->
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(bottom = innerPadding.calculateBottomPadding())
-                .background(MaterialTheme.colorScheme.background)
-                .statusBarsPadding()
+                .then(
+                    if (pseudoFullscreenActive) {
+                        Modifier.background(Color.Black)
+                    } else {
+                        Modifier
+                            .padding(bottom = innerPadding.calculateBottomPadding())
+                            .background(MaterialTheme.colorScheme.background)
+                            .statusBarsPadding()
+                    }
+                )
         ) {
             // Live WebViews for non-blank tabs
             WebViewContainerHost(
                 tabs = tabs.filterNot { it.isNewTab },
                 activeTabId = if (activeTab.isNewTab) "" else activeTab.id,
-                fullscreenTabId = fullscreenTabId,
+                fullscreenTabId = fullscreenTabId ?: pseudoFullscreenTabId,
                 sleepCheckTick = sleepCheckTick,
                 webViews = webViews,
                 savedWebViewStates = savedWebViewStates,
@@ -757,17 +788,35 @@ fun BrowserScreen(
                     }
                 },
                 onOrientationHint = { tabId, mode, active ->
-                    if (tabId == activeTabId || tabId == fullscreenTabId) {
+                    if (tabId == activeTabId || tabId == fullscreenTabId || tabId == pseudoFullscreenTabId) {
                         if (active) {
                             fullscreenOrientationHint = mode
-                            if (fullscreenView == null && mode != "auto") {
+                            if (fullscreenView == null && !pseudoFullscreenActive && mode != "auto") {
                                 jsLockActive = true
                                 jsLockTabId = tabId
                             }
-                        } else if (fullscreenView == null) {
+                        } else if (fullscreenView == null && !pseudoFullscreenActive) {
                             jsLockActive = false
                             jsLockTabId = null
                             fullscreenOrientationHint = "auto"
+                        }
+                    }
+                },
+                onPseudoFullscreen = { tabId, active, mode ->
+                    if (tabId == activeTabId || tabId == pseudoFullscreenTabId) {
+                        if (active) {
+                            clearOmniboxFocus()
+                            pseudoFullscreenTabId = tabId
+                            pseudoFullscreenActive = true
+                            if (mode != "auto") {
+                                fullscreenOrientationHint = mode
+                            }
+                        } else if (pseudoFullscreenTabId == null || pseudoFullscreenTabId == tabId) {
+                            pseudoFullscreenActive = false
+                            pseudoFullscreenTabId = null
+                            if (fullscreenView == null) {
+                                fullscreenOrientationHint = "auto"
+                            }
                         }
                     }
                 }
@@ -881,15 +930,26 @@ fun BrowserScreen(
     }
 
     if (showAdBlockSheet) {
+        val currentSiteVpnMode = remember(currentHost, siteVpnModes) {
+            if (currentHost != null) siteVpnModes[currentHost] ?: SiteVpnMode.AUTO else SiteVpnMode.AUTO
+        }
         AdBlockSheet(
             settings = adBlockSettings,
             stats = adBlockStats,
             currentHost = currentHost,
+            siteVpnMode = currentSiteVpnMode,
+            hideVpn = hideAllMode,
+            onSetSiteVpnMode = { mode ->
+                if (currentHost != null) {
+                    viewModel.setSiteVpnMode(currentHost, mode)
+                }
+            },
             onDismiss = { viewModel.setShowAdBlockSheet(false) },
             onToggleEnabled = { viewModel.setAdBlockEnabled(it) },
             onToggleCosmetic = { viewModel.setCosmeticFilterEnabled(it) },
             onTogglePopup = { viewModel.setPopupBlockEnabled(it) },
             onToggleSiteWhitelist = { viewModel.toggleCurrentSiteWhitelist() },
+            onToggleAllowedResourceHost = { host -> viewModel.toggleAllowedResourceHost(host) },
             onResetStats = { viewModel.resetAdBlockStats() }
         )
     }
@@ -946,10 +1006,6 @@ fun BrowserScreen(
     }
 
     if (showSiteDataSheet) {
-        val knownHosts = remember(tabs, history) {
-            (tabs.mapNotNull { SiteDataManager.extractHost(it.url) } +
-                history.mapNotNull { SiteDataManager.extractHost(it.url) }).distinct()
-        }
         val activeHost = remember(activeTab.url, activeTab.isHome, activeTab.isNewTab) {
             if (activeTab.isHome || activeTab.isNewTab) null else SiteDataManager.extractHost(activeTab.url)
         }
@@ -961,7 +1017,6 @@ fun BrowserScreen(
         }
         SiteDataSheet(
             activeUrl = if (activeTab.isHome || activeTab.isNewTab) null else activeTab.url,
-            knownHosts = knownHosts,
             sitePermissions = sitePerms,
             androidPermissionsGranted = osPerms,
             onSetSitePermission = { host, type, decision ->
@@ -974,9 +1029,6 @@ fun BrowserScreen(
             onSiteCleared = { host ->
                 viewModel.reloadTabsMatchingHost(host)
                 viewModel.showMessage(context.getString(R.string.site_data_cleared_toast, host))
-            },
-            onAllCleared = {
-                viewModel.showMessage(context.getString(R.string.site_data_all_cleared_toast))
             }
         )
     }
@@ -1197,17 +1249,23 @@ fun BrowserScreen(
     }
 
     if (showSettingsScreen) {
+        val knownSiteHosts = remember(tabs, history) {
+            (tabs.mapNotNull { SiteDataManager.extractHost(it.url) } +
+                history.mapNotNull { SiteDataManager.extractHost(it.url) }).distinct()
+        }
         SettingsScreen(
             darkMode = darkMode,
             webDarkMode = webDarkMode,
+            accentColorHex = accentColorHex,
             alwaysHttps = alwaysHttps,
             bypassCopyRestrictions = bypassCopyRestrictions,
             rememberSession = rememberSession,
             pauseHistory = pauseHistory,
             autoUpdateProviders = autoUpdateProviders,
+            blockAutoNewTabs = blockAutoNewTabs,
+            dynamicTabWidth = dynamicTabWidth,
             hideAllMode = hideAllMode,
             hideVideoDetector = hideVideoDetector,
-            hideVideoPlayer = hideVideoPlayer,
             askBeforeDownload = askBeforeDownload,
             defaultDownloadFolderName = if (defaultDownloadTreeUri != null) {
                 defaultDownloadFolderName
@@ -1219,18 +1277,19 @@ fun BrowserScreen(
             builtInDomainCount = viewModel.adBlocker.getBuiltInDomainCount(),
             providers = adBlockProviders,
             providerLoading = providerLoading,
-            htmlInfo = htmlInfo,
-            txtFileName = syncInfo.fileName,
+            knownSiteHosts = knownSiteHosts,
             onClose = { viewModel.setShowSettingsScreen(false) },
             onToggleDarkMode = { viewModel.toggleDarkMode() },
             onToggleWebDarkMode = { viewModel.setWebDarkMode(it) },
+            onSelectAccentColor = { viewModel.setAccentColorHex(it) },
             onToggleAlwaysHttps = { viewModel.setAlwaysHttps(it) },
             onToggleBypassCopy = { viewModel.setBypassCopyRestrictions(it) },
             onToggleRememberSession = { viewModel.setRememberSession(it) },
             onTogglePauseHistory = { viewModel.setPauseHistory(it) },
             onToggleAutoUpdateProviders = { viewModel.setAutoUpdateProviders(it) },
+            onToggleBlockAutoNewTabs = { viewModel.setBlockAutoNewTabs(it) },
+            onToggleDynamicTabWidth = { viewModel.setDynamicTabWidth(it) },
             onToggleHideVideoDetector = { viewModel.setHideVideoDetector(it) },
-            onToggleHideVideoPlayer = { viewModel.setHideVideoPlayer(it) },
             onToggleAskBeforeDownload = { viewModel.setAskBeforeDownload(it) },
             onPickDefaultDownloadFolder = { viewModel.requestPickDefaultDownloadFolder() },
             onResetDefaultDownloadFolder = { viewModel.resetDefaultDownloadFolder() },
@@ -1242,9 +1301,13 @@ fun BrowserScreen(
             onRefreshProvider = { provider -> viewModel.refreshAdBlockProvider(provider) },
             onRefreshAllProviders = { viewModel.refreshAllAdBlockProviders() },
             onRemoveProvider = { id -> viewModel.removeAdBlockProvider(id) },
-            onOpenHtmlSettings = { viewModel.setShowHtmlSheet(true) },
-            onOpenTxtSettings = { viewModel.setShowSyncSheet(true) },
-            onClearHistoryAndCache = { viewModel.clearCache() },
+            onSiteDataCleared = { host ->
+                viewModel.reloadTabsMatchingHost(host)
+                viewModel.showMessage(context.getString(R.string.site_data_cleared_toast, host))
+            },
+            onAllSiteDataCleared = {
+                viewModel.showMessage(context.getString(R.string.site_data_all_cleared_toast))
+            },
             onOpenHiddenPrivacy = { viewModel.setShowHiddenPrivacyScreen(true) },
             onExportSettingsBackup = { viewModel.requestExportSettingsBackup() },
             onImportSettingsBackup = { viewModel.requestImportSettingsBackup() }
@@ -1254,8 +1317,12 @@ fun BrowserScreen(
     if (showHiddenPrivacyScreen) {
         HiddenPrivacyScreen(
             hideAllMode = hideAllMode,
+            htmlInfo = htmlInfo,
+            txtFileName = syncInfo.fileName,
             onClose = { viewModel.setShowHiddenPrivacyScreen(false) },
-            onToggleHideAllMode = { viewModel.setHideAllMode(it) }
+            onToggleHideAllMode = { viewModel.setHideAllMode(it) },
+            onOpenHtmlSettings = { viewModel.setShowHtmlSheet(true) },
+            onOpenTxtSettings = { viewModel.setShowSyncSheet(true) }
         )
     }
 
@@ -1334,7 +1401,10 @@ fun BrowserScreen(
                                 FrameLayout.LayoutParams.MATCH_PARENT
                             )
                         )
-                        container.post { currentFullscreenView.requestFocus() }
+                        container.post {
+                            currentFullscreenView.requestLayout()
+                            currentFullscreenView.requestFocus()
+                        }
                     }
                 },
                 onRelease = { container ->
@@ -1369,7 +1439,8 @@ private fun WebViewContainerHost(
     onMessage: (String) -> Unit,
     onEnterFullscreen: (tabId: String, view: View, callback: WebChromeClient.CustomViewCallback) -> Unit,
     onExitFullscreen: (tabId: String) -> Unit,
-    onOrientationHint: (tabId: String, mode: String, active: Boolean) -> Unit
+    onOrientationHint: (tabId: String, mode: String, active: Boolean) -> Unit,
+    onPseudoFullscreen: (tabId: String, active: Boolean, mode: String) -> Unit
 ) {
     AndroidView(
         modifier = Modifier.fillMaxSize(),
@@ -1438,6 +1509,9 @@ private fun WebViewContainerHost(
                         },
                         onOrientationHint = { mode, active ->
                             onOrientationHint(tab.id, mode, active)
+                        },
+                        onPseudoFullscreen = { active, mode ->
+                            onPseudoFullscreen(tab.id, active, mode)
                         },
                         savedState = restoredBundle
                     )
@@ -1573,6 +1647,7 @@ private fun OperaBottomDock(
     hideAllMode: Boolean = false,
     hideVideoPlayer: Boolean,
     videoPlayerActive: Boolean,
+    dynamicTabWidth: Boolean = true,
     onSelectTab: (String) -> Unit,
     onCloseTab: (String) -> Unit,
     onNewTab: () -> Unit,
@@ -1598,9 +1673,7 @@ private fun OperaBottomDock(
     onOpenAdBlock: () -> Unit,
     onToggleDesktop: () -> Unit,
     onCopyUrl: () -> Unit,
-    onShareUrl: () -> Unit,
-    onOpenExternal: () -> Unit,
-    onClearCache: () -> Unit
+    onShareUrl: () -> Unit
 ) {
     val visibleTabs = remember(tabs, hideAllMode) {
         if (hideAllMode) tabs.filterNot { it.isHome } else tabs
@@ -1630,24 +1703,41 @@ private fun OperaBottomDock(
                     .padding(top = 3.dp, bottom = 2.dp, start = 6.dp, end = 4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                LazyRow(
-                    state = listState,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    contentPadding = PaddingValues(end = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f)
-                ) {
-                    items(visibleTabs, key = { it.id }) { tab ->
-                        val isActive = !videoPlayerActive && tab.id == activeTab.id
-                        val tintInt = tabTints[tab.id] ?: android.graphics.Color.rgb(98, 114, 224)
-                        MiniTabPill(
-                            tab = tab,
-                            isActive = isActive,
-                            favicon = tabFavicons[tab.id],
-                            tintColor = Color(tintInt),
-                            onSelect = { onSelectTab(tab.id) },
-                            onClose = { onCloseTab(tab.id) }
-                        )
+                BoxWithConstraints(modifier = Modifier.weight(1f)) {
+                    val hasHomeTab = visibleTabs.any { it.isHome }
+                    val regularCount = visibleTabs.count { !it.isHome }
+                    val gap = 5.dp
+                    val regularTabWidth: Dp = if (!dynamicTabWidth || regularCount <= 0) {
+                        82.dp
+                    } else {
+                        val homeBlock = if (hasHomeTab) 41.dp + gap else 0.dp
+                        val available = (maxWidth - homeBlock - gap - 0.5.dp).coerceAtLeast(41.dp)
+                        val fittedWidth = (available - (gap * (regularCount - 1))) / regularCount
+                        fittedWidth.coerceAtLeast(41.dp)
+                    }
+
+                    LazyRow(
+                        state = listState,
+                        horizontalArrangement = Arrangement.spacedBy(gap),
+                        contentPadding = PaddingValues(end = gap),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        items(visibleTabs, key = { it.id }) { tab ->
+                            val isActive = !videoPlayerActive && tab.id == activeTab.id
+                            val tintInt = tabTints[tab.id] ?: remember(tab.id) {
+                                BrowserViewModel.fallbackTintFor(tab.id)
+                            }
+                            MiniTabPill(
+                                tab = tab,
+                                isActive = isActive,
+                                favicon = tabFavicons[tab.id],
+                                tintColor = Color(tintInt),
+                                regularWidth = regularTabWidth,
+                                onSelect = { onSelectTab(tab.id) },
+                                onClose = { onCloseTab(tab.id) }
+                            )
+                        }
                     }
                 }
 
@@ -1681,7 +1771,7 @@ private fun OperaBottomDock(
                 // and dark translucent interior with crisp red outer border and white play arrow.
                 if (!hideVideoPlayer) {
                     val baseDark = MaterialTheme.colorScheme.surfaceContainerLowest
-                    val redTint = Color(0xFFEF4444)
+                    val redTint = MaterialTheme.colorScheme.primary
                     val cardBg = redTint.copy(alpha = if (videoPlayerActive) 0.34f else 0.17f).compositeOver(baseDark)
                     val borderColor = if (videoPlayerActive) {
                         redTint.copy(alpha = 0.85f)
@@ -1967,36 +2057,7 @@ private fun OperaBottomDock(
                         onDismissRequest = { onToggleMenu(false) },
                         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
                     ) {
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    if (activeDownloadsCount > 0) {
-                                        "${stringResource(R.string.menu_downloads)} ($activeDownloadsCount)"
-                                    } else {
-                                        stringResource(R.string.menu_downloads)
-                                    }
-                                )
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    Icons.Rounded.Download,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
-                            },
-                            onClick = onOpenDownloads
-                        )
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.menu_open_local_file)) },
-                            leadingIcon = {
-                                Icon(
-                                    Icons.Rounded.FolderOpen,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.tertiary
-                                )
-                            },
-                            onClick = onOpenLocalFile
-                        )
+                        // Exact requested order: VPN, Reklam Engelleyici, Geçmiş, Dosya Aç, İndirilenler, Ayarlar
                         if (!hideAllMode) {
                             DropdownMenuItem(
                                 text = {
@@ -2027,6 +2088,17 @@ private fun OperaBottomDock(
                             )
                         }
                         DropdownMenuItem(
+                            text = { Text(stringResource(R.string.menu_ad_block)) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Rounded.Shield,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.secondary
+                                )
+                            },
+                            onClick = onOpenAdBlock
+                        )
+                        DropdownMenuItem(
                             text = { Text(stringResource(R.string.menu_history)) },
                             leadingIcon = {
                                 Icon(
@@ -2038,15 +2110,26 @@ private fun OperaBottomDock(
                             onClick = onOpenHistory
                         )
                         DropdownMenuItem(
-                            text = { Text(stringResource(R.string.menu_ad_block)) },
+                            text = { Text(stringResource(R.string.menu_open_local_file)) },
                             leadingIcon = {
                                 Icon(
-                                    Icons.Rounded.Shield,
+                                    Icons.Rounded.FolderOpen,
                                     contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.secondary
+                                    tint = MaterialTheme.colorScheme.tertiary
                                 )
                             },
-                            onClick = onOpenAdBlock
+                            onClick = onOpenLocalFile
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.menu_downloads)) },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Rounded.Download,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            },
+                            onClick = onOpenDownloads
                         )
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.menu_settings)) },
@@ -2087,22 +2170,7 @@ private fun OperaBottomDock(
                                 },
                                 onClick = onShareUrl
                             )
-                            DropdownMenuItem(
-                                text = { Text(stringResource(R.string.menu_open_external)) },
-                                leadingIcon = {
-                                    Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = null)
-                                },
-                                onClick = onOpenExternal
-                            )
                         }
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.menu_clear_cache_and_history)) },
-                            leadingIcon = {
-                                Icon(Icons.Rounded.DeleteSweep, contentDescription = null)
-                            },
-                            onClick = onClearCache
-                        )
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         // Bottom row: Back | Forward | Reload side-by-side left-to-right
                         Row(
@@ -2167,16 +2235,20 @@ private fun MiniTabPill(
     isActive: Boolean,
     favicon: Bitmap?,
     tintColor: Color,
+    regularWidth: Dp = 82.dp,
     onSelect: () -> Unit,
     onClose: () -> Unit
 ) {
     val baseDark = MaterialTheme.colorScheme.surfaceContainerLowest
-    // Subtle, dark, translucent-style per-tab tint so adjacent tabs stay visually distinct
-    val cardBg = tintColor.copy(alpha = if (isActive) 0.34f else 0.17f).compositeOver(baseDark)
+    val effectiveTint = if (tab.isHome) MaterialTheme.colorScheme.primary else tintColor
+    // Subtle, dark, translucent-style per-tab tint; home tab follows active theme like Video Player pill
+    val cardBg = effectiveTint.copy(alpha = if (isActive) 0.34f else 0.17f).compositeOver(baseDark)
     val borderColor = if (isActive) {
-        tintColor.copy(alpha = 0.85f)
+        effectiveTint.copy(alpha = 0.85f)
+    } else if (tab.isHome) {
+        effectiveTint.copy(alpha = 0.55f)
     } else {
-        tintColor.copy(alpha = 0.34f)
+        effectiveTint.copy(alpha = 0.34f)
     }
 
     val label = remember(tab.title, tab.url, tab.isHome, tab.isNewTab) {
@@ -2189,9 +2261,9 @@ private fun MiniTabPill(
         }
     }
 
-    // Normal tabs: 82x33dp (same ~2.48 aspect ratio as previous 72x29dp, slightly bigger)
-    // Permanent Xopener home tab: exact same 33dp height, half width (41dp), icon-only
-    val pillWidth = if (tab.isHome) 41.dp else 82.dp
+    // Permanent Xopener home tab: exact same 33dp height, 41dp width, icon-only
+    val pillWidth = if (tab.isHome) 41.dp else regularWidth
+    val isUltraCompact = !tab.isHome && pillWidth <= 50.dp
     val pillHeight = 33.dp
     val wrapperHeight = 36.dp
 
@@ -2230,11 +2302,11 @@ private fun MiniTabPill(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(
-                            start = 6.dp,
-                            end = if (isActive) 20.dp else 6.dp
+                            start = if (isUltraCompact) 4.dp else 6.dp,
+                            end = if (isActive && !isUltraCompact) 20.dp else if (isActive) 15.dp else 4.dp
                         ),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    horizontalArrangement = if (isUltraCompact && !isActive) Arrangement.Center else Arrangement.spacedBy(3.dp)
                 ) {
                     when {
                         tab.isAudioPlaying -> {
@@ -2266,21 +2338,23 @@ private fun MiniTabPill(
                         }
                     }
 
-                    Text(
-                        text = label,
-                        style = MaterialTheme.typography.labelLarge.copy(
-                            fontSize = 11.sp,
-                            fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium
-                        ),
-                        color = when {
-                            isActive -> MaterialTheme.colorScheme.onSurface
-                            tab.isSleeping -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
-                            else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.82f)
-                        },
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
+                    if (!isUltraCompact) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontSize = 11.sp,
+                                fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium
+                            ),
+                            color = when {
+                                isActive -> MaterialTheme.colorScheme.onSurface
+                                tab.isSleeping -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.55f)
+                                else -> MaterialTheme.colorScheme.onSurface.copy(alpha = 0.82f)
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
             }
         }

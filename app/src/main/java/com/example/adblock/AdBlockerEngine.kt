@@ -23,10 +23,77 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
     @Volatile
     var settings: AdBlockSettings = AdBlockSettings()
 
+    private class CompiledFilterRules(
+        val hostBlocked: HashSet<String> = HashSet(),
+        val thirdPartyBlocked: HashSet<String> = HashSet(),
+        val exceptionDomains: HashSet<String> = HashSet(),
+        val pathBlocked: HashMap<String, MutableList<String>> = HashMap(),
+        val thirdPartyPathBlocked: HashMap<String, MutableList<String>> = HashMap()
+    )
+
     @Volatile
+    private var compiledRules: CompiledFilterRules = CompiledFilterRules()
+
     var customBlockedDomains: Set<String> = emptySet()
+        set(value) {
+            field = value
+            compiledRules = compileCustomRules(value)
+        }
+
+    private fun compileCustomRules(entries: Set<String>): CompiledFilterRules {
+        val rules = CompiledFilterRules()
+        for (raw in entries) {
+            val entry = raw.trim().lowercase(Locale.ROOT)
+            if (entry.isEmpty()) continue
+            when {
+                entry.startsWith("@@:") -> {
+                    val d = entry.removePrefix("@@:").removePrefix("www.").trimEnd('.')
+                    if (d.contains('.')) rules.exceptionDomains.add(d)
+                }
+                entry.startsWith("3p:") -> {
+                    val d = entry.removePrefix("3p:").removePrefix("www.").trimEnd('.')
+                    if (d.contains('.') && !PROTECTED_ROOT_DOMAINS.contains(d)) {
+                        rules.thirdPartyBlocked.add(d)
+                    }
+                }
+                entry.startsWith("p3:") -> {
+                    val hp = entry.removePrefix("p3:")
+                    val slash = hp.indexOf('/')
+                    if (slash > 2) {
+                        val h = hp.substring(0, slash).removePrefix("www.").trimEnd('.')
+                        val p = hp.substring(slash)
+                        if (h.contains('.') && p.length >= 4) {
+                            rules.thirdPartyPathBlocked.getOrPut(h) { ArrayList(2) }.add(p)
+                        }
+                    }
+                }
+                entry.startsWith("p:") -> {
+                    val hp = entry.removePrefix("p:")
+                    val slash = hp.indexOf('/')
+                    if (slash > 2) {
+                        val h = hp.substring(0, slash).removePrefix("www.").trimEnd('.')
+                        val p = hp.substring(slash)
+                        if (h.contains('.') && p.length >= 4) {
+                            rules.pathBlocked.getOrPut(h) { ArrayList(2) }.add(p)
+                        }
+                    }
+                }
+                else -> {
+                    val d = entry.removePrefix("www.").trimEnd('.')
+                    if (d.contains('.') && !PROTECTED_ROOT_DOMAINS.contains(d)) {
+                        rules.hostBlocked.add(d)
+                    }
+                }
+            }
+        }
+        return rules
+    }
 
     fun getTotalBlocked(): Long = totalBlocked.get()
+
+    fun setTotalBlocked(value: Long) {
+        totalBlocked.set(value.coerceAtLeast(0L))
+    }
 
     fun getPageBlocked(tabId: String): Int = tabPageCounts[tabId]?.get() ?: 0
 
@@ -67,22 +134,54 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
             return false
         }
 
+        // Check user-allowed individual resource hosts
+        if (isHostAllowedNormalized(host, current.allowedResourceHosts)) {
+            return false
+        }
+
         // Check exact host and all parent domains (host is already lowercased)
-        if (isDomainBlockedNormalized(host)) {
+        val normalizedHost = host.trimEnd('.').removePrefix("www.")
+        val isThirdParty = normalizedPageHost != null &&
+            normalizedHost != normalizedPageHost &&
+            !normalizedHost.endsWith(".$normalizedPageHost")
+        val isSameOrParentOfPage = normalizedPageHost != null &&
+            (normalizedHost == normalizedPageHost || normalizedPageHost.endsWith(".$normalizedHost"))
+        val pathLower = (requestUri.encodedPath ?: "").lowercase(Locale.ROOT)
+        val rules = compiledRules
+
+        // 1. Built-in verified ad/tracker networks
+        if (matchesDomainSet(host, BLOCKED_DOMAINS) && !isSameOrParentOfPage) {
             recordBlock(tabId, host)
             return true
         }
 
-        // Fast third-party ad/tracker path heuristic
-        val isThirdParty = normalizedPageHost != null &&
-            host != normalizedPageHost &&
-            !host.endsWith(".$normalizedPageHost")
-        if (isThirdParty) {
-            val pathAndQuery = (requestUri.encodedPath ?: "").lowercase(Locale.ROOT)
-            if (isBlockedPath(pathAndQuery)) {
+        // 2. Respect filter-list exception rules (@@||domain^)
+        if (!isHostAllowedNormalized(host, rules.exceptionDomains)) {
+            // 3. Custom host rules (never self-block the current site or its parent root)
+            if (!isSameOrParentOfPage && matchesDomainSet(host, rules.hostBlocked)) {
                 recordBlock(tabId, host)
                 return true
             }
+            // 4. Third-party-only filter rules (||domain^$third-party)
+            if (isThirdParty && matchesDomainSet(host, rules.thirdPartyBlocked)) {
+                recordBlock(tabId, host)
+                return true
+            }
+            // 5. Path-specific rules (||host/path^) — blocks ONLY matching path, never the whole site
+            if (pathLower.isNotEmpty() && matchesPathMap(normalizedHost, pathLower, rules.pathBlocked)) {
+                recordBlock(tabId, host)
+                return true
+            }
+            if (isThirdParty && pathLower.isNotEmpty() && matchesPathMap(normalizedHost, pathLower, rules.thirdPartyPathBlocked)) {
+                recordBlock(tabId, host)
+                return true
+            }
+        }
+
+        // 6. Fast third-party ad/tracker path heuristic
+        if (isThirdParty && isBlockedPath(pathLower)) {
+            recordBlock(tabId, host)
+            return true
         }
         return false
     }
@@ -102,6 +201,9 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
         val host = uri.host?.lowercase(Locale.ROOT)?.removePrefix("www.") ?: return true
         val normalizedPageHost = pageHost?.lowercase(Locale.ROOT)?.removePrefix("www.")
         if (normalizedPageHost != null && current.whitelistedHosts.contains(normalizedPageHost)) {
+            return false
+        }
+        if (isHostAllowedNormalized(host, current.allowedResourceHosts)) {
             return false
         }
         if (isDomainBlocked(host)) return true
@@ -147,16 +249,56 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
         return isDomainBlockedNormalized(rawHost.lowercase(Locale.ROOT))
     }
 
-    private fun isDomainBlockedNormalized(lowerHost: String): Boolean {
-        var host = lowerHost.trimEnd('.')
-        val custom = customBlockedDomains
+    private fun isHostAllowedNormalized(lowerHost: String, allowedHosts: Set<String>): Boolean {
+        if (allowedHosts.isEmpty()) return false
+        var host = lowerHost.trimEnd('.').removePrefix("www.")
         while (host.isNotEmpty()) {
-            if (BLOCKED_DOMAINS.contains(host) || custom.contains(host)) return true
+            if (allowedHosts.contains(host)) return true
             val dot = host.indexOf('.')
             if (dot < 0 || dot == host.lastIndex) break
             host = host.substring(dot + 1)
         }
         return false
+    }
+
+    private fun matchesDomainSet(lowerHost: String, set: Set<String>): Boolean {
+        if (set.isEmpty()) return false
+        var host = lowerHost.trimEnd('.')
+        while (host.isNotEmpty()) {
+            if (set.contains(host)) return true
+            val dot = host.indexOf('.')
+            if (dot < 0 || dot == host.lastIndex) break
+            host = host.substring(dot + 1)
+        }
+        return false
+    }
+
+    private fun matchesPathMap(
+        lowerHost: String,
+        lowerPath: String,
+        map: Map<String, List<String>>
+    ): Boolean {
+        if (map.isEmpty()) return false
+        var host = lowerHost.trimEnd('.')
+        while (host.isNotEmpty()) {
+            val prefixes = map[host]
+            if (prefixes != null) {
+                for (i in prefixes.indices) {
+                    if (lowerPath.startsWith(prefixes[i])) return true
+                }
+            }
+            val dot = host.indexOf('.')
+            if (dot < 0 || dot == host.lastIndex) break
+            host = host.substring(dot + 1)
+        }
+        return false
+    }
+
+    private fun isDomainBlockedNormalized(lowerHost: String): Boolean {
+        if (matchesDomainSet(lowerHost, BLOCKED_DOMAINS)) return true
+        val rules = compiledRules
+        if (isHostAllowedNormalized(lowerHost, rules.exceptionDomains)) return false
+        return matchesDomainSet(lowerHost, rules.hostBlocked)
     }
 
     fun getBuiltInDomainCount(): Int = BLOCKED_DOMAINS.size
@@ -240,7 +382,7 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                 'adsterra.com','clickadu.com','hilltopads.net','monetag.com','admaven.com','realsrv.com',
                 'tsyndicate.com','exdynsrv.com','onclkds.com','onclickads.net','linkvertise.com','ouo.io'
               ];
-              const dlRe = /(\.(zip|rar|7z|pdf|apk|mp4|m4v|mkv|webm|mov|mp3|wav|flac|png|jpe?g|webp|gif|doc|docx|xls|xlsx|ppt|pptx|csv|txt|exe|dmg|iso)(\?|$|#)|[/?&](download|dl=1|dl=|attachment|export|getfile|file=|force_download)=?|\/(dl|download|downloads|get|file|export|media|cdn)\/)/i;
+              const dlRe = /(\.(zip|rar|7z|pdf|apk|xapk|apks|ipa|mp4|m4v|mkv|webm|mov|mp3|m4a|aac|ogg|wav|flac|png|jpe?g|webp|gif|svg|doc|docx|xls|xlsx|ppt|pptx|csv|txt|json|xml|exe|msi|dmg|iso|tar|gz|bz2|xz|epub|mobi)(\?|$|#)|[/?&](download|dl=1|dl=|attachment|export|getfile|file=|force_download|download_file|rscd=|response-content-disposition|x-amz-signature|x-goog-signature|sig=)|\/(dl|d|download|downloads|get|file|files|export|media|cdn|attachments?)\/)/i;
               function matchHost(h, list){
                 for(var i=0;i<list.length;i++){
                   var d = list[i];
@@ -271,7 +413,7 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                     return null;
                   }
                   const sameSite = tgtHost === curHost || tgtHost.endsWith('.' + curHost);
-                  const recentClick = (Date.now() - lastTrustedClickAt) < 1500;
+                  const recentClick = (Date.now() - lastTrustedClickAt) < 2500;
                   const allowed = sameSite || matchHost(tgtHost, oauthHosts) || dlRe.test(raw) || recentClick;
                   if (!allowed) {
                     return null;
@@ -281,6 +423,78 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                 }
                 return origOpen ? origOpen.apply(window, arguments) : null;
               };
+            })();
+        """.trimIndent()
+
+        // Dedicated auto-new-tab / unsolicited popup guard (independent of ad blocker, never injected on Xopener home)
+        val AUTO_NEW_TAB_GUARD_JS: String = """
+            (function(){
+              if(window.__xopAutoTabGuardDone) return;
+              window.__xopAutoTabGuardDone = true;
+              var lastTrustedAt = 0;
+              var openedForGestureAt = 0;
+              var gestureEvents = ['click','pointerup','touchend','keydown'];
+              gestureEvents.forEach(function(evt){
+                window.addEventListener(evt, function(e){
+                  if (e && e.isTrusted) lastTrustedAt = Date.now();
+                }, true);
+              });
+              var oauthHosts = [
+                'accounts.google.com','oauth2.googleapis.com','apis.google.com','accounts.youtube.com',
+                'appleid.apple.com','login.microsoftonline.com','login.live.com','login.yahoo.com',
+                'github.com','discord.com','auth0.com','okta.com','facebook.com','m.facebook.com',
+                'api.twitter.com','x.com','twitter.com','steamcommunity.com','twitch.tv','id.twitch.tv'
+              ];
+              var dlRe = /(\.(zip|rar|7z|pdf|apk|xapk|apks|ipa|mp4|m4v|mkv|webm|mov|mp3|m4a|aac|ogg|wav|flac|png|jpe?g|webp|gif|svg|doc|docx|xls|xlsx|ppt|pptx|csv|txt|json|xml|exe|msi|dmg|iso|tar|gz|bz2|xz|epub|mobi)(\?|$|#)|[/?&](download|dl=1|dl=|attachment|export|getfile|file=|force_download|download_file|rscd=|response-content-disposition|x-amz-signature|x-goog-signature)=?|\/(dl|d|download|downloads|get|file|files|export|attachments?)\/)/i;
+              function isOAuth(host){
+                for(var i=0;i<oauthHosts.length;i++){
+                  var d = oauthHosts[i];
+                  if(host === d || host.endsWith('.' + d)) return true;
+                }
+                return false;
+              }
+              function isAllowedOpen(url, hasDownloadAttr){
+                var now = Date.now();
+                var raw = String(url || '').trim();
+                if (hasDownloadAttr) return true;
+                if (raw.startsWith('blob:') || raw.startsWith('data:')) return true;
+                if (now - lastTrustedAt > 2500) return false;
+                if (!raw || raw.toLowerCase() === 'about:blank') return false;
+                try {
+                  var target = new URL(raw, location.href);
+                  var curHost = (location.hostname || '').replace(/^www\./, '').toLowerCase();
+                  var tgtHost = (target.hostname || '').replace(/^www\./, '').toLowerCase();
+                  if (isOAuth(tgtHost) || dlRe.test(raw)) return true;
+                  if (openedForGestureAt === lastTrustedAt) return false;
+                  if (tgtHost === curHost || tgtHost.endsWith('.' + curHost)) {
+                    openedForGestureAt = lastTrustedAt;
+                    return true;
+                  }
+                  return false;
+                } catch(e){
+                  return false;
+                }
+              }
+              var origOpen = window.open;
+              window.open = function(url, name, specs){
+                if (!isAllowedOpen(url, false)) return null;
+                return origOpen ? origOpen.apply(window, arguments) : null;
+              };
+              try {
+                var origClick = HTMLAnchorElement.prototype.click;
+                if (origClick && !origClick.__xopAutoGuardWrapped) {
+                  var wrappedAutoClick = function(){
+                    var hasDl = !!(this.hasAttribute && this.hasAttribute('download'));
+                    var tgt = (this.getAttribute && this.getAttribute('target')) || '';
+                    if (!hasDl && tgt && tgt.toLowerCase() === '_blank') {
+                      if (!isAllowedOpen(this.href || '', false)) return;
+                    }
+                    return origClick.apply(this, arguments);
+                  };
+                  wrappedAutoClick.__xopAutoGuardWrapped = true;
+                  HTMLAnchorElement.prototype.click = wrappedAutoClick;
+                }
+              } catch(e){}
             })();
         """.trimIndent()
 
@@ -500,8 +714,8 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
             })();
         """.trimIndent()
 
-        // Bridges ONLY real hardware mouse clicks (pointerType === 'mouse') to touch-only web UI handlers.
-        // Strictly ignores touchscreen/pen taps so video players never get double-fired (pause then immediate resume).
+        // Comprehensive hardware mouse hover & click compatibility across all sites and iframes.
+        // Preserves native touchscreen taps so video players never double-fire.
         val MOUSE_COMPAT_JS: String = """
             (function(){
               if (window.__xopMouseCompat) return;
@@ -509,27 +723,28 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
 
               var touchEls = new WeakSet();
               var clickPointerEls = new WeakSet();
-              var downX = 0, downY = 0, downTarget = null;
+              var downX = 0, downY = 0, downTarget = null, downTime = 0;
               var lastRealTouchAt = 0;
               var isMousePointer = false;
               var isSynthesizing = false;
               var isButtonDown = false;
               var lastButtonActionAt = 0;
+              var lastNativeClickAt = 0;
               var touchEvents = { touchstart: 1, touchend: 1, touchcancel: 1 };
               var clickMousePointerEvents = { click: 1, mousedown: 1, mouseup: 1, pointerdown: 1, pointerup: 1 };
               var nativeInteractiveTags = { VIDEO: 1, AUDIO: 1, INPUT: 1, TEXTAREA: 1, SELECT: 1, BUTTON: 1, A: 1, OPTION: 1, LABEL: 1 };
               var PLAYER_CONTAINER_SELECTOR =
-                '.video-js, .jwplayer, .plyr, .flowplayer, .fp-player, .fluid_video_wrapper, .clappr-player, [class*="player"], [id*="player"], [class*="video-wrap"], [class*="video-container"]';
+                '.video-js, .jwplayer, .plyr, .flowplayer, .fp-player, .fluid_video_wrapper, .clappr-player, .dplayer, .art-video-player, .artplayer-app, .shaka-video-container, .xgplayer, [class*="player"], [id*="player"], [class*="video-wrap"], [class*="video-container"], [class*="video-box"]';
               var INTERACTIVE_CONTROL_SELECTOR =
                 'button, a, input, select, textarea, option, label, ' +
-                '[role="button"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], ' +
+                '[role="button"], [role="link"], [role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], ' +
                 '[role="option"], [role="slider"], [role="tab"], [role="checkbox"], [role="switch"], ' +
-                '[tabindex], [data-action], [data-quality], [data-level], [data-resolution], ' +
+                '[data-action], [data-quality], [data-level], [data-resolution], ' +
                 '.vjs-control, .vjs-menu, .vjs-menu-item, .plyr__control, .plyr__menu, ' +
                 '.jw-icon, .jw-settings-menu, .jw-option, .jw-reset-text, ' +
                 '[class*="control"], [class*="menu"], [class*="quality"], [class*="option"], ' +
                 '[class*="setting"], [class*="volume"], [class*="mute"], [class*="seek"], ' +
-                '[class*="skip"], [class*="forward"], [class*="rewind"], [class*="btn"], [class*="button"]';
+                '[class*="skip"], [class*="forward"], [class*="rewind"], [class*="btn"], [class*="button"], [class*="fullscreen"], [class*="play-pause"]';
 
               try {
                 var origAdd = EventTarget.prototype.addEventListener;
@@ -553,20 +768,31 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
               function isInsideVideoPlayer(node) {
                 if (!node || !node.closest) return false;
                 try {
-                  return !!node.closest(PLAYER_CONTAINER_SELECTOR) || node.tagName === 'VIDEO';
+                  return node.tagName === 'VIDEO' || !!node.closest(PLAYER_CONTAINER_SELECTOR);
                 } catch(e) {
                   return false;
                 }
+              }
+
+              function isNativeClickable(node) {
+                if (!node || !(node instanceof Element)) return false;
+                var cur = node;
+                var d = 0;
+                while (cur && d < 4 && cur !== document.body) {
+                  if (nativeInteractiveTags[cur.tagName] && cur.tagName !== 'VIDEO') return true;
+                  cur = cur.parentElement;
+                  d++;
+                }
+                return false;
               }
 
               function isInteractiveControl(node) {
                 if (!node || !(node instanceof Element)) return false;
                 if (nativeInteractiveTags[node.tagName] && node.tagName !== 'VIDEO') return true;
                 try {
-                  if (node.closest && node.closest(INTERACTIVE_CONTROL_SELECTOR)) {
-                    // Exclude the player container itself if it just happens to match a broad class name
-                    var matched = node.closest(INTERACTIVE_CONTROL_SELECTOR);
-                    if (matched && matched.querySelector && matched.querySelector('video') &&
+                  var matched = node.closest ? node.closest(INTERACTIVE_CONTROL_SELECTOR) : null;
+                  if (matched) {
+                    if (matched.querySelector && matched.querySelector('video') &&
                         (matched.tagName === 'DIV' || matched.tagName === 'SECTION') &&
                         !(matched.getAttribute && matched.getAttribute('role'))) {
                       return false;
@@ -583,31 +809,27 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                 return false;
               }
 
-              function isTouchOnlyNode(el) {
-                if (!el || !(el instanceof Element)) return false;
-                if (nativeInteractiveTags[el.tagName]) return false;
-                if (isInteractiveControl(el)) return false;
-                var hasTouch = touchEls.has(el) ||
-                  typeof el.ontouchstart === 'function' ||
-                  typeof el.ontouchend === 'function';
-                if (!hasTouch) return false;
-                var hasClickOrPointer = clickPointerEls.has(el) ||
+              function hasDirectMouseHandler(el) {
+                return clickPointerEls.has(el) ||
                   typeof el.onclick === 'function' ||
                   typeof el.onmousedown === 'function' ||
                   typeof el.onmouseup === 'function' ||
                   typeof el.onpointerdown === 'function' ||
                   typeof el.onpointerup === 'function';
-                return !hasClickOrPointer;
               }
 
               function findTouchOnlyTarget(node) {
-                if (!node || isInsideVideoPlayer(node) || isInteractiveControl(node)) return null;
+                if (!node) return null;
                 var cur = node;
                 var depth = 0;
-                while (cur && depth < 5 && cur !== document.body && cur !== document.documentElement) {
-                  if (nativeInteractiveTags[cur.tagName]) return null;
-                  if (isInsideVideoPlayer(cur) || isInteractiveControl(cur)) return null;
-                  if (isTouchOnlyNode(cur)) return cur;
+                while (cur && depth < 10 && cur !== document.body && cur !== document.documentElement) {
+                  if (cur instanceof Element) {
+                    if (nativeInteractiveTags[cur.tagName] && cur.tagName !== 'VIDEO') return null;
+                    var hasTouch = touchEls.has(cur) ||
+                      typeof cur.ontouchstart === 'function' ||
+                      typeof cur.ontouchend === 'function';
+                    if (hasTouch && !hasDirectMouseHandler(cur)) return cur;
+                  }
                   cur = cur.parentElement;
                   depth++;
                 }
@@ -618,7 +840,7 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                 try {
                   if (typeof Touch === 'function' && typeof TouchEvent === 'function') {
                     var touch = new Touch({
-                      identifier: Date.now() & 0x7fffffff,
+                      identifier: (Date.now() & 0x7fffffff),
                       target: target,
                       clientX: evt.clientX,
                       clientY: evt.clientY,
@@ -645,16 +867,32 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                 } catch(e){}
               }
 
-              document.addEventListener('touchstart', function() {
-                if (!isSynthesizing) lastRealTouchAt = Date.now();
+              document.addEventListener('touchstart', function(e) {
+                if (e && e.isTrusted && !isSynthesizing) lastRealTouchAt = Date.now();
               }, true);
-              document.addEventListener('touchend', function() {
-                if (!isSynthesizing) lastRealTouchAt = Date.now();
+              document.addEventListener('touchend', function(e) {
+                if (e && e.isTrusted && !isSynthesizing) lastRealTouchAt = Date.now();
+              }, true);
+              document.addEventListener('click', function(e) {
+                if (e && e.isTrusted && !isSynthesizing) lastNativeClickAt = Date.now();
+              }, true);
+
+              window.addEventListener('blur', function() {
+                isButtonDown = false;
+                isMousePointer = false;
               }, true);
 
               document.addEventListener('mousedown', function(e) {
                 if (!e.isTrusted) return;
-                isButtonDown = true;
+                if (e.button === 0) {
+                  isButtonDown = true;
+                  if (!isMousePointer) {
+                    downX = e.clientX;
+                    downY = e.clientY;
+                    downTarget = e.target;
+                    downTime = Date.now();
+                  }
+                }
                 lastButtonActionAt = Date.now();
               }, true);
 
@@ -676,26 +914,25 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                 if (e.button === 0) isButtonDown = true;
                 if (e.pointerType !== 'mouse') {
                   isMousePointer = false;
-                  lastRealTouchAt = Date.now();
+                  if (e.pointerType === 'touch' || e.pointerType === 'pen') {
+                    lastRealTouchAt = Date.now();
+                  }
                   return;
                 }
                 if (e.button !== 0) return;
-                // Extra guard: if a real touch happened recently, ignore compat pointer/mouse events
-                if (Date.now() - lastRealTouchAt < 1000) {
-                  isMousePointer = false;
-                  return;
-                }
+                ensureMouseCursorVisible();
                 isMousePointer = true;
                 downX = e.clientX;
                 downY = e.clientY;
                 downTarget = e.target;
+                downTime = Date.now();
               }, true);
 
-              // Hardware mouse cursor visibility, matchMedia(hover/pointer), and gentle video-control wake
               var cursorStyleAdded = false;
               var lastHoverWakeAt = 0;
               var lastHoverX = -1;
               var lastHoverY = -1;
+              var lastHoveredTarget = null;
               var lastHoveredPlayer = null;
               var mouseActive = !!window.__xopHasMouse;
               var mqWatchers = [];
@@ -706,7 +943,7 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                 for (var i = 0; i < mqWatchers.length; i++) {
                   try {
                     var item = mqWatchers[i];
-                    var nextVal = item.wantTrue ? true : false;
+                    var nextVal = item.wantTrue;
                     if (item.last !== nextVal) {
                       item.last = nextVal;
                       var ev = { matches: nextVal, media: item.query };
@@ -727,9 +964,9 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                     var isNoHoverQuery = noHoverRe.test(q);
                     var mql = origMM.call(window, q);
                     if (!isHoverQuery && !isNoHoverQuery) return mql;
-                    var entry = { query: q, wantTrue: isHoverQuery, last: mql.matches, listeners: [] };
+                    var entry = { query: q, wantTrue: isHoverQuery, last: mouseActive ? isHoverQuery : mql.matches, listeners: [] };
                     mqWatchers.push(entry);
-                    var proxy = {
+                    return {
                       media: q,
                       get matches() { return mouseActive ? entry.wantTrue : mql.matches; },
                       get onchange() { return mql.onchange; },
@@ -755,7 +992,6 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                       },
                       dispatchEvent: function(ev) { return mql.dispatchEvent ? mql.dispatchEvent(ev) : false; }
                     };
-                    return proxy;
                   };
                   wrappedMM.__xopWrapped = true;
                   window.matchMedia = wrappedMM;
@@ -780,11 +1016,21 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                     'html.__xop_mouse_active video,' +
                     'html.__xop_mouse_active [class*="player"],' +
                     'html.__xop_mouse_active [id*="player"],' +
-                    'html.__xop_mouse_active [class*="video-js"],' +
+                    'html.__xop_mouse_active .video-js,' +
                     'html.__xop_mouse_active .plyr,' +
                     'html.__xop_mouse_active .jwplayer' +
                     '{ cursor: auto !important; }' +
-                    'html.__xop_mouse_active video:hover::-webkit-media-controls { opacity: 1; }';
+                    'html.__xop_mouse_active a, html.__xop_mouse_active button, html.__xop_mouse_active [role="button"] { cursor: pointer !important; }' +
+                    'html.__xop_mouse_active input[type="text"], html.__xop_mouse_active input[type="search"], html.__xop_mouse_active textarea { cursor: text !important; }' +
+                    'html.__xop_mouse_active video:hover::-webkit-media-controls,' +
+                    'html.__xop_mouse_active video.__xop_controls_awake::-webkit-media-controls { opacity: 1 !important; }' +
+                    'html.__xop_mouse_active .__xop_controls_awake .vjs-control-bar,' +
+                    'html.__xop_mouse_active .__xop_controls_awake .jw-controls,' +
+                    'html.__xop_mouse_active .__xop_controls_awake .plyr__controls,' +
+                    'html.__xop_mouse_active .__xop_controls_awake .fp-controls,' +
+                    'html.__xop_mouse_active .__xop_controls_awake [class*="control-bar"],' +
+                    'html.__xop_mouse_active .__xop_controls_awake [class*="controls"]' +
+                    '{ opacity: 1 !important; visibility: visible !important; }';
                   (document.head || document.documentElement).appendChild(st);
                 } catch(e){}
               }
@@ -792,17 +1038,17 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
               function clearCursorNoneUpwards(el) {
                 var cur = el;
                 var d = 0;
-                while (cur && d < 6 && cur !== document.documentElement) {
+                while (cur && d < 8 && cur !== document.documentElement) {
                   try {
-                    if (cur.style && cur.style.cursor === 'none') {
-                      cur.style.cursor = 'auto';
-                    }
+                    if (cur.style && cur.style.cursor === 'none') cur.style.cursor = 'auto';
                   } catch(e){}
                   cur = cur.parentElement;
                   d++;
                 }
               }
 
+              var awakeTimer = null;
+              var awakeContainer = null;
               function wakePlayerClasses(container) {
                 if (!container || !container.classList) return;
                 try {
@@ -814,12 +1060,7 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                     container.classList.remove('jw-flag-user-inactive');
                     container.classList.add('jw-flag-user-active');
                   }
-                  if (container.classList.contains('plyr--hide-controls')) {
-                    container.classList.remove('plyr--hide-controls');
-                  }
-                  if (container.classList.contains('controls-hidden')) {
-                    container.classList.remove('controls-hidden');
-                  }
+                  container.classList.remove('plyr--hide-controls', 'controls-hidden', 'hide-controls');
                   if (container.classList.contains('user-inactive')) {
                     container.classList.remove('user-inactive');
                     container.classList.add('user-active');
@@ -828,27 +1069,74 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                     container.classList.remove('is-inactive');
                     container.classList.add('is-active');
                   }
+                  if (awakeContainer && awakeContainer !== container) {
+                    awakeContainer.classList.remove('__xop_controls_awake');
+                  }
+                  awakeContainer = container;
+                  container.classList.add('__xop_controls_awake');
+                  if (awakeTimer) clearTimeout(awakeTimer);
+                  awakeTimer = setTimeout(function() {
+                    if (awakeContainer) {
+                      awakeContainer.classList.remove('__xop_controls_awake');
+                      awakeContainer = null;
+                    }
+                  }, 3200);
                 } catch(e){}
               }
 
-              function dispatchGentleMouseMove(target, win, cx, cy, dx, dy) {
+              function makeMouseInit(win, cx, cy, dx, dy, buttons) {
+                return {
+                  bubbles: true,
+                  cancelable: false,
+                  composed: true,
+                  view: win,
+                  clientX: cx,
+                  clientY: cy,
+                  pageX: cx + (win.scrollX || 0),
+                  pageY: cy + (win.scrollY || 0),
+                  screenX: cx,
+                  screenY: cy,
+                  movementX: dx,
+                  movementY: dy,
+                  buttons: buttons || 0
+                };
+              }
+
+              function dispatchLeaveEvents(target, win, cx, cy, dx, dy) {
                 if (!target || typeof target.dispatchEvent !== 'function') return;
+                var baseInit = makeMouseInit(win, cx, cy, dx, dy, 0);
                 try {
-                  target.dispatchEvent(new MouseEvent('mousemove', {
-                    bubbles: true,
-                    cancelable: false,
-                    composed: true,
-                    view: win,
-                    clientX: cx,
-                    clientY: cy,
-                    pageX: cx + (win.scrollX || 0),
-                    pageY: cy + (win.scrollY || 0),
-                    screenX: cx,
-                    screenY: cy,
-                    movementX: dx,
-                    movementY: dy,
-                    buttons: 0
-                  }));
+                  if (typeof PointerEvent === 'function') {
+                    var pInit = Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true }, baseInit);
+                    target.dispatchEvent(new PointerEvent('pointerout', pInit));
+                    target.dispatchEvent(new PointerEvent('pointerleave', Object.assign({}, pInit, { bubbles: false })));
+                  }
+                } catch(e){}
+                try {
+                  target.dispatchEvent(new MouseEvent('mouseout', baseInit));
+                  target.dispatchEvent(new MouseEvent('mouseleave', Object.assign({}, baseInit, { bubbles: false })));
+                } catch(e){}
+              }
+
+              function dispatchPointerAndMouse(target, win, cx, cy, dx, dy, includeEnter) {
+                if (!target || typeof target.dispatchEvent !== 'function') return;
+                var baseInit = makeMouseInit(win, cx, cy, dx, dy, 0);
+                try {
+                  if (typeof PointerEvent === 'function') {
+                    var pInit = Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true }, baseInit);
+                    if (includeEnter) {
+                      target.dispatchEvent(new PointerEvent('pointerover', pInit));
+                      target.dispatchEvent(new PointerEvent('pointerenter', Object.assign({}, pInit, { bubbles: false })));
+                    }
+                    target.dispatchEvent(new PointerEvent('pointermove', pInit));
+                  }
+                } catch(e){}
+                try {
+                  if (includeEnter) {
+                    target.dispatchEvent(new MouseEvent('mouseover', baseInit));
+                    target.dispatchEvent(new MouseEvent('mouseenter', Object.assign({}, baseInit, { bubbles: false })));
+                  }
+                  target.dispatchEvent(new MouseEvent('mousemove', baseInit));
                 } catch(e){}
               }
 
@@ -858,14 +1146,16 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                   (el && el.closest && el.closest('video')) ||
                   (playerContainer && playerContainer.querySelector ? playerContainer.querySelector('video') : null);
 
-                if (!videoEl && !playerContainer && doc && doc.querySelectorAll) {
+                if (!videoEl && doc && doc.querySelectorAll) {
                   var allVids = doc.querySelectorAll('video');
                   for (var i = 0; i < allVids.length; i++) {
                     var vr = allVids[i].getBoundingClientRect();
-                    if (vr.width >= 80 && vr.height >= 60 &&
+                    if (vr.width >= 60 && vr.height >= 40 &&
                         cx >= vr.left && cx <= vr.right && cy >= vr.top && cy <= vr.bottom) {
                       videoEl = allVids[i];
-                      playerContainer = videoEl.parentElement;
+                      if (!playerContainer) {
+                        playerContainer = videoEl.closest ? (videoEl.closest(PLAYER_CONTAINER_SELECTOR) || videoEl.parentElement) : videoEl.parentElement;
+                      }
                       break;
                     }
                   }
@@ -873,22 +1163,67 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                 return { playerContainer: playerContainer, videoEl: videoEl };
               }
 
-              function wakeAtNormalizedPoint(nx, ny) {
-                if (isSynthesizing || isButtonDown) return;
+              function deepElementAt(doc, win, cx, cy) {
+                var el = doc.elementFromPoint(cx, cy);
+                var hops = 0;
+                while (el && hops < 10) {
+                  hops++;
+                  if (el.shadowRoot && typeof el.shadowRoot.elementFromPoint === 'function') {
+                    var inner = el.shadowRoot.elementFromPoint(cx, cy);
+                    if (inner && inner !== el) { el = inner; continue; }
+                  }
+                  if (el.tagName === 'IFRAME') {
+                    var rect = el.getBoundingClientRect();
+                    var localX = cx - rect.left;
+                    var localY = cy - rect.top;
+                    var rw = rect.width > 0 ? rect.width : 1;
+                    var rh = rect.height > 0 ? rect.height : 1;
+                    var canReadSameOrigin = false;
+                    try {
+                      var subDoc = el.contentDocument;
+                      if (subDoc && el.contentWindow) {
+                        canReadSameOrigin = true;
+                        var subEl = subDoc.elementFromPoint(localX, localY);
+                        if (subEl) {
+                          doc = subDoc;
+                          win = el.contentWindow;
+                          cx = localX;
+                          cy = localY;
+                          el = subEl;
+                          continue;
+                        }
+                      }
+                    } catch(err){}
+                    if (!canReadSameOrigin && el.contentWindow) {
+                      try {
+                        el.contentWindow.postMessage({
+                          __xopHover: true,
+                          nx: Math.max(0, Math.min(1, localX / rw)),
+                          ny: Math.max(0, Math.min(1, localY / rh))
+                        }, '*');
+                      } catch(err){}
+                    }
+                  }
+                  break;
+                }
+                return { el: el, doc: doc, win: win, cx: cx, cy: cy };
+              }
+
+              function wakeAtClientPoint(rawCx, rawCy, force) {
+                if (isSynthesizing) return;
                 var now = Date.now();
-                if (now - lastButtonActionAt < 250) return;
-                if (now - lastHoverWakeAt < 120) return;
+                if (isButtonDown && (now - lastButtonActionAt > 1200)) isButtonDown = false;
+                if (!force && isButtonDown) return;
+                if (!force && (now - lastHoverWakeAt < 32)) return;
                 lastHoverWakeAt = now;
                 ensureMouseCursorVisible();
 
-                var doc = document;
-                var win = window;
-                var vv = win.visualViewport;
-                var w = (vv && vv.width) ? vv.width : (win.innerWidth || doc.documentElement.clientWidth || 1);
-                var h = (vv && vv.height) ? vv.height : (win.innerHeight || doc.documentElement.clientHeight || 1);
-                var cx = Math.max(0, Math.min(w - 1, nx * w));
-                var cy = Math.max(0, Math.min(h - 1, ny * h));
-                var dx = (lastHoverX >= 0) ? (cx - lastHoverX) : 2;
+                var vv = window.visualViewport;
+                var vw = (vv && vv.width) ? vv.width : (window.innerWidth || document.documentElement.clientWidth || 1);
+                var vh = (vv && vv.height) ? vv.height : (window.innerHeight || document.documentElement.clientHeight || 1);
+                var cx = Math.max(0, Math.min(vw - 1, rawCx));
+                var cy = Math.max(0, Math.min(vh - 1, rawCy));
+                var dx = (lastHoverX >= 0) ? (cx - lastHoverX) : 1;
                 var dy = (lastHoverY >= 0) ? (cy - lastHoverY) : 0;
                 if (dx === 0 && dy === 0) dx = 1;
                 lastHoverX = cx;
@@ -896,74 +1231,43 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
 
                 isSynthesizing = true;
                 try {
-                  var el = doc.elementFromPoint(cx, cy);
-                  var hops = 0;
-                  while (el && hops < 8) {
-                    hops++;
-                    if (el.shadowRoot && typeof el.shadowRoot.elementFromPoint === 'function') {
-                      var inner = el.shadowRoot.elementFromPoint(cx, cy);
-                      if (inner && inner !== el) { el = inner; continue; }
-                    }
-                    if (el.tagName === 'IFRAME') {
-                      var rect = el.getBoundingClientRect();
-                      var localX = cx - rect.left;
-                      var localY = cy - rect.top;
-                      var rw = rect.width > 0 ? rect.width : 1;
-                      var rh = rect.height > 0 ? rect.height : 1;
-                      var canReadSameOrigin = false;
-                      try {
-                        var subDoc = el.contentDocument;
-                        if (subDoc && el.contentWindow) {
-                          canReadSameOrigin = true;
-                          var subEl = subDoc.elementFromPoint(localX, localY);
-                          if (subEl) {
-                            doc = subDoc;
-                            win = el.contentWindow;
-                            cx = localX;
-                            cy = localY;
-                            el = subEl;
-                            continue;
-                          }
-                        }
-                      } catch(err){}
-                      if (!canReadSameOrigin && el.contentWindow) {
-                        try {
-                          el.contentWindow.postMessage({
-                            __xopHover: true,
-                            nx: Math.max(0, Math.min(1, localX / rw)),
-                            ny: Math.max(0, Math.min(1, localY / rh))
-                          }, '*');
-                        } catch(err){}
-                      }
-                    }
-                    break;
-                  }
-
+                  var hit = deepElementAt(document, window, cx, cy);
+                  var el = hit.el;
                   if (!el) return;
                   clearCursorNoneUpwards(el);
 
-                  var found = findPlayerAndVideo(doc, el, cx, cy);
+                  // Leave previous hovered element cleanly so dropdowns/tooltips/CSS-JS menus update
+                  if (lastHoveredTarget && lastHoveredTarget !== el) {
+                    dispatchLeaveEvents(lastHoveredTarget, hit.win, hit.cx, hit.cy, dx, dy);
+                  }
+                  var enteredEl = (lastHoveredTarget !== el);
+                  lastHoveredTarget = el;
+                  dispatchPointerAndMouse(el, hit.win, hit.cx, hit.cy, dx, dy, enteredEl);
+
+                  // Extra video-player wake handling
+                  var found = findPlayerAndVideo(hit.doc, el, hit.cx, hit.cy);
                   var playerContainer = found.playerContainer;
                   var videoEl = found.videoEl;
-
                   if (playerContainer || videoEl) {
+                    var target = playerContainer || videoEl;
+                    var enteredPlayer = (lastHoveredPlayer !== target);
+                    lastHoveredPlayer = target;
                     if (playerContainer) {
                       clearCursorNoneUpwards(playerContainer);
                       wakePlayerClasses(playerContainer);
-                      lastHoveredPlayer = playerContainer;
                     }
                     if (videoEl) {
                       clearCursorNoneUpwards(videoEl);
                       if (videoEl.parentElement) wakePlayerClasses(videoEl.parentElement);
+                      if (!playerContainer) wakePlayerClasses(videoEl);
                     }
-                    // Never synthesize move events directly over buttons/menus/options so active clicks & popups stay intact
-                    if (!isInteractiveControl(el)) {
-                      var moveTarget = playerContainer || videoEl;
-                      if (moveTarget) {
-                        dispatchGentleMouseMove(moveTarget, win, cx, cy, dx, dy);
-                      }
+                    if (target !== el) {
+                      dispatchPointerAndMouse(target, hit.win, hit.cx, hit.cy, dx, dy, enteredPlayer);
                     }
-                  } else if (lastHoveredPlayer) {
+                    if (videoEl && videoEl !== target && videoEl !== el) {
+                      dispatchPointerAndMouse(videoEl, hit.win, hit.cx, hit.cy, dx, dy, enteredPlayer);
+                    }
+                  } else {
                     lastHoveredPlayer = null;
                   }
                 } catch(e){} finally {
@@ -971,7 +1275,16 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                 }
               }
 
-              window.__xopNativeHover = wakeAtNormalizedPoint;
+              function wakeAtNormalizedPoint(nx, ny, force) {
+                var vv = window.visualViewport;
+                var vw = (vv && vv.width) ? vv.width : (window.innerWidth || document.documentElement.clientWidth || 1);
+                var vh = (vv && vv.height) ? vv.height : (window.innerHeight || document.documentElement.clientHeight || 1);
+                wakeAtClientPoint(nx * vw, ny * vh, force);
+              }
+
+              window.__xopNativeHover = function(nx, ny, force) {
+                wakeAtNormalizedPoint(nx, ny, !!force);
+              };
               window.__xopSetMousePresent = function(present) {
                 if (present) ensureMouseCursorVisible();
               };
@@ -980,22 +1293,22 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                 try {
                   var d = ev && ev.data;
                   if (d && d.__xopHover === true && typeof d.nx === 'number' && typeof d.ny === 'number') {
-                    wakeAtNormalizedPoint(d.nx, d.ny);
+                    wakeAtNormalizedPoint(d.nx, d.ny, false);
                   }
                 } catch(e){}
               }, false);
 
-              function wakeHoveredVideoControls(e) {
-                if (!e || !e.isTrusted || isSynthesizing || isButtonDown) return;
+              function wakeHoveredFromTrustedEvent(e) {
+                if (!e || !e.isTrusted || isSynthesizing) return;
+                if (e.buttons === 0) isButtonDown = false;
                 if (e.buttons && e.buttons !== 0) return;
                 if (e.pointerType === 'touch' || e.pointerType === 'pen') return;
-                if (e.sourceCapabilities && e.sourceCapabilities.firesTouchEvents) return;
-                var w = window.innerWidth || 1;
-                var h = window.innerHeight || 1;
-                wakeAtNormalizedPoint(e.clientX / w, e.clientY / h);
+                if (e.sourceCapabilities && e.sourceCapabilities.firesTouchEvents && e.pointerType !== 'mouse') return;
+                wakeAtClientPoint(e.clientX, e.clientY, false);
               }
 
-              document.addEventListener('mousemove', wakeHoveredVideoControls, true);
+              document.addEventListener('mousemove', wakeHoveredFromTrustedEvent, true);
+              document.addEventListener('pointermove', wakeHoveredFromTrustedEvent, true);
 
               document.addEventListener('pointerup', function(e) {
                 if (!e.isTrusted) return;
@@ -1003,49 +1316,47 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                 lastButtonActionAt = Date.now();
                 if (e.button !== 0 || e.pointerType !== 'mouse' || !isMousePointer) return;
                 isMousePointer = false;
-                if (Date.now() - lastRealTouchAt < 1000) return;
-                if (e.sourceCapabilities && e.sourceCapabilities.firesTouchEvents) return;
                 var dx = Math.abs(e.clientX - downX);
                 var dy = Math.abs(e.clientY - downY);
-                if (dx > 8 || dy > 8) return;
+                if (dx > 18 || dy > 18) return;
                 var target = e.target || downTarget;
                 if (!target) return;
+                var upStartAt = Date.now();
 
-                // Clicking directly on a <video> or bare player backdrop gently wakes hidden controls without double-clicking buttons
                 if (isInsideVideoPlayer(target)) {
-                  if (!isInteractiveControl(target)) {
-                    ensureMouseCursorVisible();
-                    var found = findPlayerAndVideo(document, target, e.clientX, e.clientY);
-                    var pc = found.playerContainer;
-                    var vid = found.videoEl;
-                    var cx = e.clientX, cy = e.clientY;
-                    setTimeout(function() {
-                      isSynthesizing = true;
-                      try {
-                        if (pc) {
-                          clearCursorNoneUpwards(pc);
-                          wakePlayerClasses(pc);
-                          dispatchGentleMouseMove(pc, window, cx, cy, 2, 0);
-                        }
-                        if (vid) {
-                          clearCursorNoneUpwards(vid);
-                          if (vid.parentElement) wakePlayerClasses(vid.parentElement);
-                          if (vid !== pc) dispatchGentleMouseMove(vid, window, cx, cy, 2, 0);
-                        }
-                      } finally {
-                        isSynthesizing = false;
+                  ensureMouseCursorVisible();
+                  var found = findPlayerAndVideo(document, target, e.clientX, e.clientY);
+                  var pc = found.playerContainer;
+                  var vid = found.videoEl;
+                  var cx = e.clientX, cy = e.clientY;
+                  setTimeout(function() {
+                    isSynthesizing = true;
+                    try {
+                      if (pc) {
+                        clearCursorNoneUpwards(pc);
+                        wakePlayerClasses(pc);
+                        dispatchPointerAndMouse(pc, window, cx, cy, 2, 0, true);
                       }
-                    }, 0);
-                  }
-                  return;
+                      if (vid) {
+                        clearCursorNoneUpwards(vid);
+                        if (vid.parentElement) wakePlayerClasses(vid.parentElement);
+                        dispatchPointerAndMouse(vid, window, cx, cy, 2, 0, true);
+                      }
+                    } finally {
+                      isSynthesizing = false;
+                    }
+                  }, 10);
                 }
 
+                // Bridge touch-only elements AND elements where mouseup never produced a click
                 var touchTarget = findTouchOnlyTarget(target);
-                if (!touchTarget) return;
-
-                var clickHandled = false;
+                var clickObserved = false;
                 var onClickCheck = function(ce) {
-                  if (ce && ce.defaultPrevented) clickHandled = true;
+                  if (ce && (ce.defaultPrevented || ce.target === target || ce.target === touchTarget ||
+                      (target.contains && target.contains(ce.target)) ||
+                      (ce.target && ce.target.contains && ce.target.contains(target)))) {
+                    clickObserved = true;
+                  }
                 };
                 document.addEventListener('click', onClickCheck, true);
                 var snapshot = {
@@ -1055,32 +1366,198 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                 };
                 setTimeout(function() {
                   document.removeEventListener('click', onClickCheck, true);
-                  if (clickHandled || (Date.now() - lastRealTouchAt < 1000)) return;
-                  isSynthesizing = true;
-                  try {
-                    dispatchSyntheticTouch(touchTarget, 'touchstart', snapshot);
-                    dispatchSyntheticTouch(touchTarget, 'touchend', snapshot);
-                  } finally {
-                    isSynthesizing = false;
+                  if (clickObserved || lastNativeClickAt >= upStartAt - 5) return;
+                  if (touchTarget) {
+                    isSynthesizing = true;
+                    try {
+                      dispatchSyntheticTouch(touchTarget, 'touchstart', snapshot);
+                      dispatchSyntheticTouch(touchTarget, 'touchend', snapshot);
+                    } finally {
+                      isSynthesizing = false;
+                    }
+                    return;
                   }
-                }, 0);
+                  // Fallback click ONLY if a non-native interactive element received zero click events
+                  if (!isNativeClickable(target) && isInteractiveControl(target)) {
+                    isSynthesizing = true;
+                    try {
+                      target.dispatchEvent(new MouseEvent('click', {
+                        bubbles: true, cancelable: true, composed: true, view: window,
+                        clientX: snapshot.clientX, clientY: snapshot.clientY,
+                        screenX: snapshot.screenX, screenY: snapshot.screenY,
+                        button: 0, buttons: 0, detail: 1
+                      }));
+                    } catch(err){} finally {
+                      isSynthesizing = false;
+                    }
+                  }
+                }, 48);
               }, true);
+
+              var XOP_CONTROL_RE = /vjs-|jw-|plyr|fp-|control|seek|progress|fullscreen|play|pause|mute|volume|setting|menu|caption|subtitle|bar|toolbar|timeline|scrubber|btn|button|slider|skip|forward|rewind|quality|speed|pip|cast|airplay|chromecast|share|close|modal|dialog/i;
+              var lastOverlaySweepAt = 0;
+              var lastDebugLogAt = 0;
+
+              function xopDebugLog() {
+                var now = Date.now();
+                if (now - lastDebugLogAt < 250) return;
+                lastDebugLogAt = now;
+                try {
+                  var args = ['[XopenerMouse]'];
+                  for (var i = 0; i < arguments.length; i++) args.push(arguments[i]);
+                  console.debug.apply(console, args);
+                } catch(e){}
+              }
+
+              function isTransparentColor(c) {
+                if (!c) return true;
+                var s = String(c).toLowerCase().replace(/\s+/g, '');
+                if (s === 'transparent' || s === 'rgba(0,0,0,0)') return true;
+                var m = s.match(/^rgba?\([^,]+,[^,]+,[^,]+,([^)]+)\)$/);
+                if (m && parseFloat(m[1]) <= 0.05) return true;
+                return false;
+              }
+
+              function looksLikeRealControl(el) {
+                if (!el || el.nodeType !== 1) return true;
+                var tag = (el.tagName || '').toLowerCase();
+                if (tag === 'video' || tag === 'button' || tag === 'input' || tag === 'select' ||
+                    tag === 'textarea' || tag === 'svg' || tag === 'path' || tag === 'canvas' ||
+                    tag === 'label' || tag === 'summary' || tag === 'audio') return true;
+                var role = (el.getAttribute && el.getAttribute('role') || '').toLowerCase();
+                if (role === 'button' || role === 'slider' || role === 'menuitem' || role === 'tab' ||
+                    role === 'switch' || role === 'checkbox' || role === 'dialog') return true;
+                var meta = (typeof el.className === 'string' ? el.className : '') + ' ' +
+                           (el.id || '') + ' ' +
+                           (el.getAttribute && (el.getAttribute('aria-label') || '') || '');
+                if (XOP_CONTROL_RE.test(meta)) return true;
+                var txt = (el.textContent || '').trim();
+                if (txt.length > 0) return true;
+                if (el.querySelector && el.querySelector('svg, img, video, button, input, [role="button"]')) return true;
+                return false;
+              }
+
+              function isInvisibleBlockingOverlay(el, vidRect) {
+                if (!el || el.nodeType !== 1 || el.dataset && el.dataset.xopOverlayCleared === '1') return false;
+                if (looksLikeRealControl(el)) return false;
+                var tag = (el.tagName || '').toLowerCase();
+                if (tag !== 'div' && tag !== 'a' && tag !== 'span' && tag !== 'section' && tag !== 'ins' && tag !== 'aside') {
+                  return false;
+                }
+                var cs;
+                try { cs = window.getComputedStyle(el); } catch(e) { return false; }
+                if (!cs || cs.pointerEvents === 'none' || cs.display === 'none' || cs.visibility === 'hidden') return false;
+                var op = parseFloat(cs.opacity);
+                var isOpHidden = !isNaN(op) && op <= 0.05;
+                var isBgTransparent = isTransparentColor(cs.backgroundColor) &&
+                                      (!cs.backgroundImage || cs.backgroundImage === 'none');
+                if (!isOpHidden && !isBgTransparent) return false;
+                var r = el.getBoundingClientRect();
+                var coversWidth = r.width >= vidRect.width * 0.45;
+                var coversHeight = r.height >= vidRect.height * 0.45;
+                var isOverlayPos = cs.position === 'absolute' || cs.position === 'fixed' || cs.position === 'sticky';
+                return (isOverlayPos && r.width >= 40 && r.height >= 40) || (coversWidth && coversHeight);
+              }
+
+              function sweepInvisibleVideoOverlays(force) {
+                var now = Date.now();
+                if (!force && (now - lastOverlaySweepAt < 600)) return 0;
+                lastOverlaySweepAt = now;
+                var videos;
+                try { videos = document.querySelectorAll('video'); } catch(e) { return 0; }
+                var cleared = 0;
+                for (var i = 0; i < videos.length; i++) {
+                  var vid = videos[i];
+                  var vr;
+                  try { vr = vid.getBoundingClientRect(); } catch(e) { continue; }
+                  if (!vr || vr.width < 80 || vr.height < 50) continue;
+                  var points = [
+                    [vr.left + vr.width * 0.5, vr.top + vr.height * 0.5],
+                    [vr.left + vr.width * 0.5, vr.top + vr.height * 0.85],
+                    [vr.left + vr.width * 0.25, vr.top + vr.height * 0.5],
+                    [vr.left + vr.width * 0.75, vr.top + vr.height * 0.5],
+                    [vr.left + vr.width * 0.88, vr.top + vr.height * 0.85]
+                  ];
+                  for (var p = 0; p < points.length; p++) {
+                    var px = points[p][0], py = points[p][1];
+                    if (px < 0 || py < 0 || px >= window.innerWidth || py >= window.innerHeight) continue;
+                    var guard = 0;
+                    while (guard++ < 4) {
+                      var hit = null;
+                      try { hit = document.elementFromPoint(px, py); } catch(e) { break; }
+                      if (!hit || hit === vid || hit === document.body || hit === document.documentElement) break;
+                      if (hit.contains && hit.contains(vid)) break;
+                      if (!isInvisibleBlockingOverlay(hit, vr)) break;
+                      try {
+                        if (hit.dataset) hit.dataset.xopOverlayCleared = '1';
+                        hit.style.setProperty('pointer-events', 'none', 'important');
+                        cleared++;
+                        console.debug('[XopenerMouse] cleared overlay', hit.tagName, typeof hit.className === 'string' ? hit.className : '');
+                      } catch(e) { break; }
+                    }
+                  }
+                }
+                return cleared;
+              }
+
+              window.__xopSweepVideoOverlays = sweepInvisibleVideoOverlays;
+              document.addEventListener('pointermove', function(e) {
+                if (e && e.isTrusted && (e.pointerType === 'mouse' || !e.pointerType)) {
+                  xopDebugLog('hover', Math.round(e.clientX), Math.round(e.clientY), e.target && e.target.tagName);
+                }
+              }, true);
+              document.addEventListener('pointerdown', function(e) {
+                if (e && e.isTrusted && (e.pointerType === 'mouse' || !e.pointerType)) {
+                  xopDebugLog('down', e.button, Math.round(e.clientX), Math.round(e.clientY), e.target && e.target.tagName);
+                  sweepInvisibleVideoOverlays(false);
+                }
+              }, true);
+
+              setTimeout(function() { sweepInvisibleVideoOverlays(true); }, 800);
+              setTimeout(function() { sweepInvisibleVideoOverlays(true); }, 2500);
+              try {
+                var sweepTimer = null;
+                var obs = new MutationObserver(function() {
+                  if (sweepTimer) return;
+                  sweepTimer = setTimeout(function() {
+                    sweepTimer = null;
+                    sweepInvisibleVideoOverlays(false);
+                  }, 500);
+                });
+                var root = document.documentElement || document.body;
+                if (root) obs.observe(root, { childList: true, subtree: true });
+              } catch(e){}
             })();
         """.trimIndent()
 
         // Cross-frame fullscreen & landscape orientation bridge (supports cross-origin video iframes,
-        // screen.orientation.lock(), webkitEnterFullscreen(), and automatic video aspect-ratio detection)
+        // allowfullscreen patching, requestFullscreen retries, screen.orientation.lock(),
+        // webkitEnterFullscreen(), automatic video aspect-ratio detection, and CSS pseudo-fullscreen fallback)
         val FULLSCREEN_ORIENTATION_JS: String = """
             (function(){
               if (window.__xopFullscreenBridge) return;
               window.__xopFullscreenBridge = true;
 
               var watchedVideo = null;
+              var pseudoFsEl = null;
+              var pseudoFsAncestors = [];
+              var pseudoFsStyleAdded = false;
+              var pendingFsTimer = null;
 
               function sendHint(mode, active) {
                 try {
                   if (window.XopenerFullscreen && typeof window.XopenerFullscreen.setOrientation === 'function') {
                     window.XopenerFullscreen.setOrientation(String(mode || 'auto'), !!active);
+                  }
+                } catch(e){}
+              }
+
+              function sendPseudoFs(active, mode) {
+                try {
+                  if (window.XopenerFullscreen && typeof window.XopenerFullscreen.setPseudoFullscreen === 'function') {
+                    window.XopenerFullscreen.setPseudoFullscreen(!!active, String(mode || 'auto'));
+                  } else {
+                    sendHint(mode || 'auto', !!active);
                   }
                 } catch(e){}
               }
@@ -1092,14 +1569,126 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                 return 'auto';
               }
 
+              function ensureIframeAllowFullscreen(iframe) {
+                if (!iframe || iframe.tagName !== 'IFRAME') return;
+                try {
+                  if (!iframe.hasAttribute('allowfullscreen')) {
+                    iframe.setAttribute('allowfullscreen', '');
+                  }
+                  if (!iframe.hasAttribute('webkitallowfullscreen')) {
+                    iframe.setAttribute('webkitallowfullscreen', '');
+                  }
+                  var allowVal = String(iframe.getAttribute('allow') || '');
+                  var parts = allowVal ? allowVal.split(';').map(function(s){ return s.trim(); }).filter(Boolean) : [];
+                  var hasFs = parts.some(function(p){ return /^fullscreen(\s|$)/i.test(p); });
+                  if (!hasFs) {
+                    parts.push('fullscreen *');
+                    iframe.setAttribute('allow', parts.join('; '));
+                  }
+                } catch(e){}
+              }
+
+              function patchAllIframes(root) {
+                try {
+                  if (!root) return;
+                  if (root.tagName === 'IFRAME') ensureIframeAllowFullscreen(root);
+                  if (root.querySelectorAll) {
+                    var list = root.querySelectorAll('iframe');
+                    for (var i = 0; i < list.length; i++) ensureIframeAllowFullscreen(list[i]);
+                  }
+                } catch(e){}
+              }
+
+              patchAllIframes(document);
+              try {
+                var iframeObs = new MutationObserver(function(mutations) {
+                  for (var i = 0; i < mutations.length; i++) {
+                    var added = mutations[i].addedNodes;
+                    if (!added) continue;
+                    for (var j = 0; j < added.length; j++) {
+                      var n = added[j];
+                      if (n && n.nodeType === 1) patchAllIframes(n);
+                    }
+                  }
+                });
+                iframeObs.observe(document, { childList: true, subtree: true });
+              } catch(e){}
+
+              // Ensure players do not hide or disable fullscreen buttons due to false fullscreenEnabled
+              try {
+                if (typeof Document !== 'undefined' && Document.prototype) {
+                  var fsEnabledDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'fullscreenEnabled');
+                  if (!fsEnabledDesc || fsEnabledDesc.configurable) {
+                    Object.defineProperty(Document.prototype, 'fullscreenEnabled', {
+                      configurable: true,
+                      get: function() { return true; }
+                    });
+                  }
+                  var wfsEnabledDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'webkitFullscreenEnabled');
+                  if (!wfsEnabledDesc || wfsEnabledDesc.configurable) {
+                    Object.defineProperty(Document.prototype, 'webkitFullscreenEnabled', {
+                      configurable: true,
+                      get: function() { return true; }
+                    });
+                  }
+                }
+              } catch(e){}
+
+              function ensurePseudoFsStyles() {
+                if (pseudoFsStyleAdded) return;
+                pseudoFsStyleAdded = true;
+                try {
+                  var st = document.createElement('style');
+                  st.id = '__xop_pseudo_fs_css';
+                  st.textContent =
+                    'html.__xop_pseudo_fs_lock, body.__xop_pseudo_fs_lock {' +
+                    '  overflow: hidden !important;' +
+                    '  background: #000 !important;' +
+                    '}' +
+                    '.__xop_pseudo_fs {' +
+                    '  position: fixed !important;' +
+                    '  top: 0 !important; left: 0 !important; right: 0 !important; bottom: 0 !important;' +
+                    '  inset: 0 !important;' +
+                    '  width: 100vw !important; height: 100vh !important;' +
+                    '  max-width: 100vw !important; max-height: 100vh !important;' +
+                    '  min-width: 100vw !important; min-height: 100vh !important;' +
+                    '  margin: 0 !important; padding: 0 !important;' +
+                    '  border: 0 !important; border-radius: 0 !important;' +
+                    '  transform: none !important;' +
+                    '  z-index: 2147483647 !important;' +
+                    '  background: #000 !important;' +
+                    '  visibility: visible !important;' +
+                    '  opacity: 1 !important;' +
+                    '  box-sizing: border-box !important;' +
+                    '}' +
+                    'video.__xop_pseudo_fs {' +
+                    '  object-fit: contain !important;' +
+                    '}' +
+                    '.__xop_pseudo_fs_ancestor {' +
+                    '  position: static !important;' +
+                    '  transform: none !important;' +
+                    '  filter: none !important;' +
+                    '  backdrop-filter: none !important;' +
+                    '  perspective: none !important;' +
+                    '  clip-path: none !important;' +
+                    '  contain: none !important;' +
+                    '  overflow: visible !important;' +
+                    '  z-index: auto !important;' +
+                    '}';
+                  (document.head || document.documentElement).appendChild(st);
+                } catch(e){}
+              }
+
+              function getNativeFsEl() {
+                return document.fullscreenElement || document.webkitFullscreenElement || null;
+              }
+
               function pickBestVideo(root) {
                 var scope = root || document;
                 if (scope.tagName === 'VIDEO') return scope;
                 var videos = [];
                 try {
-                  if (scope.querySelectorAll) {
-                    videos = scope.querySelectorAll('video');
-                  }
+                  if (scope.querySelectorAll) videos = scope.querySelectorAll('video');
                 } catch(e){}
                 if (!videos || videos.length === 0) {
                   try { videos = document.querySelectorAll('video'); } catch(e){}
@@ -1130,11 +1719,134 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                 return 'auto';
               }
 
+              function notifyParentPseudoFs(active, mode) {
+                try {
+                  if (window.parent && window.parent !== window) {
+                    window.parent.postMessage({
+                      __xopPseudoFs: true,
+                      active: !!active,
+                      mode: String(mode || 'auto')
+                    }, '*');
+                  }
+                } catch(e){}
+              }
+
+              function enterPseudoFullscreen(el, explicitMode) {
+                if (!el || !(el instanceof Element)) return false;
+                if (getNativeFsEl()) return false;
+                var target = el;
+                if (target === document.body || target === document.documentElement) {
+                  var bestV = pickBestVideo(document);
+                  if (bestV) {
+                    target = bestV.parentElement || bestV;
+                  }
+                }
+                if (pseudoFsEl && pseudoFsEl !== target) {
+                  exitPseudoFullscreen(true);
+                }
+                ensurePseudoFsStyles();
+                pseudoFsEl = target;
+                pseudoFsAncestors = [];
+                try {
+                  document.documentElement.classList.add('__xop_pseudo_fs_lock');
+                  if (document.body) document.body.classList.add('__xop_pseudo_fs_lock');
+                  target.classList.add('__xop_pseudo_fs');
+                  var cur = target.parentElement;
+                  while (cur && cur !== document.body && cur !== document.documentElement) {
+                    cur.classList.add('__xop_pseudo_fs_ancestor');
+                    pseudoFsAncestors.push(cur);
+                    cur = cur.parentElement;
+                  }
+                } catch(e){}
+
+                var vid = pickBestVideo(target);
+                var mode = explicitMode && explicitMode !== 'auto' ? explicitMode : videoOrientation(vid);
+                watchVideo(vid);
+                sendPseudoFs(true, mode);
+                notifyParentPseudoFs(true, mode);
+                try {
+                  document.dispatchEvent(new Event('fullscreenchange'));
+                  document.dispatchEvent(new Event('webkitfullscreenchange'));
+                } catch(e){}
+                return true;
+              }
+
+              function exitPseudoFullscreen(silent) {
+                if (pendingFsTimer) {
+                  clearTimeout(pendingFsTimer);
+                  pendingFsTimer = null;
+                }
+                var hadPseudo = !!pseudoFsEl;
+                if (pseudoFsEl) {
+                  try { pseudoFsEl.classList.remove('__xop_pseudo_fs'); } catch(e){}
+                  pseudoFsEl = null;
+                }
+                for (var i = 0; i < pseudoFsAncestors.length; i++) {
+                  try { pseudoFsAncestors[i].classList.remove('__xop_pseudo_fs_ancestor'); } catch(e){}
+                }
+                pseudoFsAncestors = [];
+                try {
+                  document.documentElement.classList.remove('__xop_pseudo_fs_lock');
+                  if (document.body) document.body.classList.remove('__xop_pseudo_fs_lock');
+                } catch(e){}
+                if (hadPseudo && !silent) {
+                  clearWatchedVideo();
+                  sendPseudoFs(false, 'auto');
+                  notifyParentPseudoFs(false, 'auto');
+                  try {
+                    var iframes = document.querySelectorAll('iframe');
+                    for (var j = 0; j < iframes.length; j++) {
+                      try {
+                        if (iframes[j].contentWindow) {
+                          iframes[j].contentWindow.postMessage({ __xopExitPseudoFs: true }, '*');
+                        }
+                      } catch(err){}
+                    }
+                  } catch(e){}
+                  try {
+                    document.dispatchEvent(new Event('fullscreenchange'));
+                    document.dispatchEvent(new Event('webkitfullscreenchange'));
+                  } catch(e){}
+                }
+                return hadPseudo;
+              }
+
+              window.__xopExitPseudoFullscreen = function() {
+                exitPseudoFullscreen(false);
+              };
+
+              window.addEventListener('message', function(ev) {
+                try {
+                  var d = ev && ev.data;
+                  if (!d) return;
+                  if (d.__xopExitPseudoFs === true) {
+                    exitPseudoFullscreen(false);
+                    return;
+                  }
+                  if (d.__xopPseudoFs === true) {
+                    if (d.active) {
+                      var iframes = document.querySelectorAll('iframe');
+                      for (var i = 0; i < iframes.length; i++) {
+                        if (iframes[i].contentWindow === ev.source) {
+                          enterPseudoFullscreen(iframes[i], d.mode || 'auto');
+                          break;
+                        }
+                      }
+                    } else if (pseudoFsEl) {
+                      exitPseudoFullscreen(false);
+                    }
+                  }
+                } catch(e){}
+              }, false);
+
               function onVideoMetrics() {
-                var fsEl = document.fullscreenElement || document.webkitFullscreenElement;
-                if (!fsEl || !watchedVideo) return;
+                var fsActive = !!(getNativeFsEl() || pseudoFsEl);
+                if (!fsActive || !watchedVideo) return;
                 var mode = videoOrientation(watchedVideo);
-                if (mode !== 'auto') sendHint(mode, true);
+                if (mode !== 'auto') {
+                  if (pseudoFsEl) sendPseudoFs(true, mode);
+                  else sendHint(mode, true);
+                }
               }
 
               function clearWatchedVideo() {
@@ -1147,9 +1859,7 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                 }
               }
 
-              function probeVideoOrientation(fromFullscreen) {
-                var fsEl = document.fullscreenElement || document.webkitFullscreenElement;
-                var v = pickBestVideo(fsEl || document);
+              function watchVideo(v) {
                 if (v && v !== watchedVideo) {
                   clearWatchedVideo();
                   watchedVideo = v;
@@ -1158,6 +1868,12 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                     v.addEventListener('resize', onVideoMetrics);
                   } catch(e){}
                 }
+              }
+
+              function probeVideoOrientation(fromFullscreen) {
+                var fsEl = getNativeFsEl() || pseudoFsEl;
+                var v = pickBestVideo(fsEl || document);
+                watchVideo(v);
                 var mode = videoOrientation(v);
                 if (fromFullscreen || fsEl) {
                   sendHint(mode, true);
@@ -1172,10 +1888,12 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
               };
 
               function onFullscreenChange() {
-                var fsEl = document.fullscreenElement || document.webkitFullscreenElement;
-                if (fsEl) {
+                var nativeFs = getNativeFsEl();
+                if (nativeFs) {
+                  if (pendingFsTimer) { clearTimeout(pendingFsTimer); pendingFsTimer = null; }
+                  if (pseudoFsEl) exitPseudoFullscreen(true);
                   probeVideoOrientation(true);
-                } else {
+                } else if (!pseudoFsEl) {
                   clearWatchedVideo();
                   sendHint('auto', false);
                 }
@@ -1196,6 +1914,126 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                   ori.unlock = function() {
                     sendHint('auto', false);
                   };
+                }
+              } catch(e){}
+
+              function requestFullscreenWithFallback(el, origFn, origWebkitFn, args) {
+                if (!el) return Promise.resolve();
+                if (pendingFsTimer) { clearTimeout(pendingFsTimer); pendingFsTimer = null; }
+
+                var vid = pickBestVideo(el);
+                var mode = videoOrientation(vid);
+                watchVideo(vid);
+
+                var fallbackToVideoOrPseudo = function() {
+                  if (getNativeFsEl()) return Promise.resolve();
+                  if (vid && vid !== el) {
+                    try {
+                      if (typeof origFn === 'function') {
+                        var vp = origFn.call(vid);
+                        if (vp && typeof vp.then === 'function') {
+                          return vp.then(function(){}, function() {
+                            enterPseudoFullscreen(el, mode);
+                          });
+                        }
+                        return Promise.resolve();
+                      }
+                    } catch(e){}
+                    try {
+                      if (typeof origWebkitFn === 'function') {
+                        origWebkitFn.call(vid);
+                      }
+                    } catch(e){}
+                  }
+                  if (!getNativeFsEl()) {
+                    enterPseudoFullscreen(el, mode);
+                  }
+                  return Promise.resolve();
+                };
+
+                var p = null;
+                try {
+                  if (typeof origFn === 'function') {
+                    p = origFn.apply(el, args || []);
+                  } else if (typeof origWebkitFn === 'function') {
+                    p = origWebkitFn.apply(el, args || []);
+                  }
+                } catch(err) {
+                  // Retry without options object (some players pass unsupported navigationUI options)
+                  try {
+                    if (typeof origFn === 'function' && args && args.length > 0) {
+                      p = origFn.call(el);
+                    }
+                  } catch(err2) {
+                    return fallbackToVideoOrPseudo();
+                  }
+                }
+
+                // Schedule check in case native requestFullscreen silently does nothing inside a restricted iframe
+                pendingFsTimer = setTimeout(function() {
+                  pendingFsTimer = null;
+                  if (!getNativeFsEl() && !pseudoFsEl) {
+                    enterPseudoFullscreen(el, mode);
+                  }
+                }, 260);
+
+                if (p && typeof p.then === 'function') {
+                  return p.then(function() {
+                    if (pendingFsTimer) { clearTimeout(pendingFsTimer); pendingFsTimer = null; }
+                    if (!getNativeFsEl()) enterPseudoFullscreen(el, mode);
+                  }, function() {
+                    if (pendingFsTimer) { clearTimeout(pendingFsTimer); pendingFsTimer = null; }
+                    return fallbackToVideoOrPseudo();
+                  });
+                }
+                return Promise.resolve();
+              }
+
+              // Wrap Element.prototype.requestFullscreen & webkitRequestFullscreen
+              try {
+                var ep = window.Element && window.Element.prototype;
+                if (ep && !ep.__xopFsPatched) {
+                  ep.__xopFsPatched = true;
+                  var origReqFs = ep.requestFullscreen;
+                  var origWebkitReqFs = ep.webkitRequestFullscreen;
+                  if (typeof origReqFs === 'function') {
+                    ep.requestFullscreen = function() {
+                      return requestFullscreenWithFallback(this, origReqFs, origWebkitReqFs, arguments);
+                    };
+                  }
+                  if (typeof origWebkitReqFs === 'function') {
+                    ep.webkitRequestFullscreen = function() {
+                      return requestFullscreenWithFallback(this, origReqFs, origWebkitReqFs, arguments);
+                    };
+                  }
+                }
+              } catch(e){}
+
+              // Wrap document.exitFullscreen & webkitExitFullscreen so players cleanly leave pseudo-fullscreen too
+              try {
+                var dp = window.Document && window.Document.prototype;
+                if (dp && !dp.__xopExitFsPatched) {
+                  dp.__xopExitFsPatched = true;
+                  var origExitFs = dp.exitFullscreen;
+                  var origWebkitExitFs = dp.webkitExitFullscreen;
+                  if (typeof origExitFs === 'function') {
+                    dp.exitFullscreen = function() {
+                      if (pseudoFsEl) {
+                        exitPseudoFullscreen(false);
+                        return Promise.resolve();
+                      }
+                      return origExitFs.apply(this, arguments);
+                    };
+                  }
+                  if (typeof origWebkitExitFs === 'function') {
+                    dp.webkitExitFullscreen = function() {
+                      if (pseudoFsEl) {
+                        exitPseudoFullscreen(false);
+                        return;
+                      }
+                      return origWebkitExitFs.apply(this, arguments);
+                    };
+                  }
                 }
               } catch(e){}
 
@@ -1222,6 +2060,7 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                     if (typeof origEnter === 'function') {
                       return origEnter.apply(this, arguments);
                     }
+                    enterPseudoFullscreen(this.parentElement || this, videoOrientation(this));
                   };
                 }
               } catch(e){}
@@ -1377,42 +2216,117 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
             })();
         """.trimIndent()
 
-        // Ensures programmatic <a download> clicks on blob:/data: links reach XopenerDownloadBridge reliably
+        // Ensures blob:, data:, and <a download> links (including cross-origin or immediately revoked blobs)
+        // reliably open the native download confirmation dialog.
         val DOWNLOAD_COMPAT_JS: String = """
             (function(){
               if (window.__xopDownloadCompatDone) return;
               window.__xopDownloadCompatDone = true;
-              function forwardBlobOrData(href, suggestedName) {
-                if (!href || !window.XopenerDownload || typeof window.XopenerDownload.saveBase64Download !== 'function') return false;
-                var lower = String(href).toLowerCase();
+              var blobCache = new Map();
+              var lastTrustedUserAt = 0;
+              ['click','pointerup','touchend','keydown'].forEach(function(evt){
+                window.addEventListener(evt, function(e){
+                  if (e && e.isTrusted) lastTrustedUserAt = Date.now();
+                }, true);
+              });
+
+              try {
+                if (window.URL && typeof URL.createObjectURL === 'function' && !URL.createObjectURL.__xopWrapped) {
+                  var origCreate = URL.createObjectURL.bind(URL);
+                  var wrappedCreate = function(obj) {
+                    var url = origCreate(obj);
+                    try {
+                      if (obj instanceof Blob && url && url.indexOf('blob:') === 0) {
+                        blobCache.set(url, obj);
+                        setTimeout(function(){ blobCache.delete(url); }, 30000);
+                      }
+                    } catch(e){}
+                    return url;
+                  };
+                  wrappedCreate.__xopWrapped = true;
+                  URL.createObjectURL = wrappedCreate;
+                }
+                if (window.URL && typeof URL.revokeObjectURL === 'function' && !URL.revokeObjectURL.__xopWrapped) {
+                  var origRevoke = URL.revokeObjectURL.bind(URL);
+                  var wrappedRevoke = function(url) {
+                    setTimeout(function(){
+                      try { origRevoke(url); } catch(e){}
+                      blobCache.delete(url);
+                    }, 15000);
+                  };
+                  wrappedRevoke.__xopWrapped = true;
+                  URL.revokeObjectURL = wrappedRevoke;
+                }
+              } catch(e){}
+
+              function readBlobAndSend(blob, suggestedName, fallbackMime) {
+                try {
+                  var fr = new FileReader();
+                  fr.onloadend = function(){
+                    if (fr.result && window.XopenerDownload && typeof window.XopenerDownload.saveBase64Download === 'function') {
+                      window.XopenerDownload.saveBase64Download(String(fr.result), suggestedName || 'download', (blob && blob.type) || fallbackMime || 'application/octet-stream');
+                    }
+                  };
+                  fr.onerror = function(){
+                    if (window.XopenerDownload && typeof window.XopenerDownload.onDownloadError === 'function') {
+                      window.XopenerDownload.onDownloadError('Dosya verisi okunamadı');
+                    }
+                  };
+                  fr.readAsDataURL(blob);
+                } catch(e){}
+              }
+
+              function forwardAnchorDownload(rawHref, suggestedName, isProgrammatic) {
+                if (!rawHref || !window.XopenerDownload) return false;
+                var href = String(rawHref).trim();
+                var lower = href.toLowerCase();
                 if (lower.indexOf('data:') === 0) {
-                  window.XopenerDownload.saveBase64Download(String(href), suggestedName || 'download', '');
-                  return true;
+                  if (typeof window.XopenerDownload.saveBase64Download === 'function') {
+                    window.XopenerDownload.saveBase64Download(href, suggestedName || 'download', '');
+                    return true;
+                  }
+                  return false;
                 }
                 if (lower.indexOf('blob:') === 0) {
+                  if (typeof window.XopenerDownload.saveBase64Download !== 'function') return false;
+                  var cached = blobCache.get(href);
+                  if (cached) {
+                    readBlobAndSend(cached, suggestedName || 'download', cached.type || '');
+                    return true;
+                  }
                   fetch(href).then(function(r){ return r.blob(); }).then(function(b){
-                    var fr = new FileReader();
-                    fr.onloadend = function(){
-                      if (fr.result && window.XopenerDownload) {
-                        window.XopenerDownload.saveBase64Download(String(fr.result), suggestedName || 'download', b.type || 'application/octet-stream');
-                      }
-                    };
-                    fr.readAsDataURL(b);
-                  }).catch(function(){});
+                    readBlobAndSend(b, suggestedName || 'download', b.type || 'application/octet-stream');
+                  }).catch(function(){
+                    if (typeof window.XopenerDownload.onDownloadError === 'function') {
+                      window.XopenerDownload.onDownloadError('İndirme bağlantısı süresi dolmuş veya erişilemiyor');
+                    }
+                  });
                   return true;
+                }
+                if (lower.indexOf('http://') === 0 || lower.indexOf('https://') === 0) {
+                  if (isProgrammatic && (Date.now() - lastTrustedUserAt > 3500)) return false;
+                  if (typeof window.XopenerDownload.requestHttpDownload === 'function') {
+                    window.XopenerDownload.requestHttpDownload(href, suggestedName || '');
+                    return true;
+                  }
                 }
                 return false;
               }
+
               try {
                 var origClick = HTMLAnchorElement.prototype.click;
                 if (origClick && !origClick.__xopWrapped) {
                   var wrapped = function() {
                     try {
                       var hasDl = this.hasAttribute && this.hasAttribute('download');
-                      var href = this.href || this.getAttribute('href') || '';
-                      if (hasDl && (href.indexOf('blob:') === 0 || href.indexOf('data:') === 0)) {
+                      var rawHref = this.href || this.getAttribute('href') || '';
+                      if (hasDl && rawHref) {
+                        var absHref = rawHref;
+                        try {
+                          if (!/^(blob|data|http|https):/i.test(rawHref)) absHref = new URL(rawHref, location.href).href;
+                        } catch(e){}
                         var name = this.getAttribute('download') || '';
-                        if (forwardBlobOrData(href, name)) return;
+                        if (forwardAnchorDownload(absHref, name, true)) return;
                       }
                     } catch(e){}
                     return origClick.apply(this, arguments);
@@ -1421,24 +2335,28 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                   HTMLAnchorElement.prototype.click = wrapped;
                 }
               } catch(e){}
+
               document.addEventListener('click', function(e){
                 try {
                   var a = e.target && e.target.closest ? e.target.closest('a[download]') : null;
                   if (!a) return;
-                  var href = a.href || a.getAttribute('href') || '';
-                  if (href.indexOf('blob:') === 0 || href.indexOf('data:') === 0) {
-                    if (forwardBlobOrData(href, a.getAttribute('download') || '')) {
-                      e.preventDefault();
-                    }
+                  var rawHref = a.href || a.getAttribute('href') || '';
+                  if (!rawHref) return;
+                  var absHref = rawHref;
+                  try {
+                    if (!/^(blob|data|http|https):/i.test(rawHref)) absHref = new URL(rawHref, location.href).href;
+                  } catch(err){}
+                  if (forwardAnchorDownload(absHref, a.getAttribute('download') || '', false)) {
+                    e.preventDefault();
                   }
                 } catch(err){}
               }, true);
             })();
         """.trimIndent()
 
-        private val DOMAIN_TOKEN_REGEX = Regex("^[a-z0-9.-]+\\.[a-z]{2,}$")
+        private val DOMAIN_TOKEN_REGEX = Regex("^[a-z0-9_.-]+\\.(?:[a-z]{2,}|xn--[a-z0-9-]{2,})$")
         private val DOWNLOAD_PATH_HINT_REGEX = Regex(
-            "(\\.(zip|rar|7z|pdf|apk|mp4|m4v|mkv|webm|mov|mp3|wav|flac|png|jpe?g|webp|gif|doc|docx|xls|xlsx|ppt|pptx|csv|txt|exe|dmg|iso)(\\?|\$|#)|[/?&](download|dl=1|dl=|attachment|export|getfile|file=|force_download)=?|/(dl|download|downloads|get|file|export|media)/)",
+            "(\\.(zip|rar|7z|pdf|apk|xapk|apks|ipa|mp4|m4v|mkv|webm|mov|mp3|m4a|aac|ogg|wav|flac|png|jpe?g|webp|gif|svg|doc|docx|xls|xlsx|ppt|pptx|csv|txt|json|xml|exe|msi|dmg|iso|tar|gz|bz2|xz|epub|mobi)(\\?|\$|#)|[/?&](download|dl=1|dl=|attachment|export|getfile|file=|force_download|download_file|rscd=|response-content-disposition|x-amz-signature|x-goog-signature)=?|/(dl|d|download|downloads|get|file|files|export|media|attachments?)/)",
             RegexOption.IGNORE_CASE
         )
         private val OAUTH_ALLOWED_HOSTS = listOf(
@@ -1467,37 +2385,178 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
             "login.salesforce.com"
         )
 
-        fun parseFilterList(rawText: String, maxDomains: Int = 85_000): Set<String> {
+        // Exact root domains that must NEVER be turned into blanket whole-domain blocks by generic filter lists
+        private val PROTECTED_ROOT_DOMAINS: HashSet<String> = hashSetOf(
+            "google.com", "google.com.tr", "youtube.com", "youtu.be", "googlevideo.com", "ytimg.com",
+            "gstatic.com", "googleapis.com", "ggpht.com", "googleusercontent.com",
+            "cloudflare.com", "cdnjs.cloudflare.com", "challenges.cloudflare.com", "cloudflareinsights.com",
+            "jsdelivr.net", "cdn.jsdelivr.net", "unpkg.com", "esm.sh",
+            "github.com", "githubusercontent.com", "raw.githubusercontent.com", "githubassets.com", "gitlab.com",
+            "facebook.com", "fbcdn.net", "instagram.com", "cdninstagram.com", "whatsapp.com", "whatsapp.net",
+            "x.com", "twitter.com", "twimg.com", "t.co",
+            "reddit.com", "redditstatic.com", "redditmedia.com", "redd.it",
+            "wikipedia.org", "wikimedia.org", "wikimediafoundation.org",
+            "twitch.tv", "ttvnw.net", "jtvnw.net", "spotify.com", "scdn.co",
+            "apple.com", "icloud.com", "mzstatic.com",
+            "microsoft.com", "live.com", "office.com", "office.net", "bing.com", "azureedge.net",
+            "amazon.com", "amazonaws.com", "cloudfront.net", "akamaihd.net", "akamaized.net", "fastly.net",
+            "hcaptcha.com", "recaptcha.net", "netflix.com", "nflxvideo.net",
+            "discord.com", "discordapp.com", "discordapp.net", "telegram.org", "t.me",
+            "tiktok.com", "tiktokcdn.com", "vimeo.com", "vimeocdn.com", "dailymotion.com",
+            "jquery.com", "code.jquery.com", "bootstrapcdn.com", "fontawesome.com", "use.fontawesome.com",
+            "stripe.com", "paypal.com", "paypalobjects.com", "shopify.com", "wordpress.com", "wp.com"
+        )
+
+        private val UNSUPPORTED_FILTER_MODIFIERS = arrayOf(
+            "removeparam", "redirect", "redirect-rule", "csp", "permissions", "header",
+            "replace", "jsonprune", "uritransform", "badfilter", "generichide", "elemhide",
+            "specifichide", "genericblock", "inline-script", "inline-font", "document", "doc",
+            "popup", "popunder", "method", "denyallow", "domain=", "from=", "to=",
+            "~third-party", "~3p", "first-party", "1p", "strict1p", "strict3p", "webrtc",
+            "empty", "mp4", "noop", "ehide", "ghide", "shide", "stylesheet", "css",
+            "image", "img", "font", "media", "ping", "beacon", "object"
+        )
+
+        private fun normalizeValidDomain(raw: String?): String? {
+            val d = raw?.lowercase(Locale.ROOT)?.removePrefix("*.")?.removePrefix(".")?.removePrefix("www.")?.trimEnd('.') ?: return null
+            if (d.length <= 3 || !d.contains('.') || d == "localhost") return null
+            return if (DOMAIN_TOKEN_REGEX.matches(d)) d else null
+        }
+
+        private fun analyzeFilterOptions(rawOptions: String?): Int {
+            // Returns: 0 = safe unconditional, 1 = safe third-party only, -1 = skip (would overblock / unsupported modifier)
+            if (rawOptions.isNullOrBlank()) return 0
+            val lower = rawOptions.lowercase(Locale.ROOT)
+            val tokens = lower.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+            if (tokens.isEmpty()) return 0
+            var thirdPartyOnly = false
+            for (tok in tokens) {
+                if (tok == "third-party" || tok == "3p") {
+                    thirdPartyOnly = true
+                    continue
+                }
+                if (tok == "important" || tok == "all") continue
+                if (tok == "script" || tok == "subdocument" || tok == "xmlhttprequest" || tok == "xhr") {
+                    // Only safe when combined with third-party; handled after loop
+                    continue
+                }
+                if (UNSUPPORTED_FILTER_MODIFIERS.any { tok == it || tok.startsWith(it) }) {
+                    return -1
+                }
+                // Any unknown/negated modifier -> conservatively skip instead of breaking websites
+                return -1
+            }
+            val hasTypeRestriction = tokens.any {
+                it == "script" || it == "subdocument" || it == "xmlhttprequest" || it == "xhr"
+            }
+            if (hasTypeRestriction && !thirdPartyOnly) return -1
+            return if (thirdPartyOnly) 1 else 0
+        }
+
+        fun parseFilterList(rawText: String, maxDomains: Int = 120_000): Set<String> {
             val result = HashSet<String>()
             val lines = rawText.lineSequence()
             for (rawLine in lines) {
                 if (result.size >= maxDomains) break
                 val line = rawLine.trim()
                 if (line.isEmpty() || line.startsWith("#") || line.startsWith("!") || line.startsWith("[")) continue
-                if (line.startsWith("@@") || line.contains("##") || line.contains("#@#")) continue
+                // Skip cosmetic, procedural, scriptlet, and HTML filter rules
+                if (line.contains("##") || line.contains("#@#") || line.contains("#?#") ||
+                    line.contains("#$#") || line.contains("$$") || line.contains("$@$")
+                ) continue
 
-                val candidate: String? = when {
-                    line.startsWith("||") -> {
-                        val cleaned = line.removePrefix("||")
-                            .substringBefore('^')
-                            .substringBefore('$')
-                            .substringBefore('/')
-                            .trim()
-                        cleaned
-                    }
-                    line.startsWith("0.0.0.0 ") || line.startsWith("127.0.0.1 ") || line.startsWith("0.0.0.0\t") || line.startsWith("127.0.0.1\t") -> {
-                        line.split(Regex("\\s+")).getOrNull(1)?.substringBefore('#')?.trim()
-                    }
-                    else -> {
-                        if (!line.contains('/') && !line.contains('*') && !line.contains(' ')) line else null
-                    }
+                // Exception rules (@@||domain^) -> preserve allowlist fixes from filter authors
+                if (line.startsWith("@@||")) {
+                    val rest = line.removePrefix("@@||")
+                    if (rest.contains('$')) continue
+                    val target = rest.substringBefore('^').trimEnd('/')
+                    if (target.contains('/') || target.contains('*') || target.contains(':')) continue
+                    val norm = normalizeValidDomain(target) ?: continue
+                    result.add("@@:$norm")
+                    continue
                 }
-                val normalized = candidate?.lowercase(Locale.ROOT)?.removePrefix("www.")?.trimEnd('.') ?: continue
-                if (normalized.length > 3 &&
-                    normalized != "localhost" &&
-                    DOMAIN_TOKEN_REGEX.matches(normalized)
-                ) {
-                    result.add(normalized)
+                if (line.startsWith("@@")) continue
+
+                when {
+                    // ABP / uBlock / AdGuard domain-anchored rules: ||host^, ||host^$third-party, ||host/path^
+                    line.startsWith("||") -> {
+                        val afterAnchor = line.removePrefix("||")
+                        val dollarIdx = afterAnchor.indexOf('$')
+                        val patternPart = if (dollarIdx >= 0) afterAnchor.substring(0, dollarIdx) else afterAnchor
+                        val optionsPart = if (dollarIdx >= 0) afterAnchor.substring(dollarIdx + 1) else null
+                        val optMode = analyzeFilterOptions(optionsPart)
+                        if (optMode < 0) continue
+
+                        // Skip wildcard or regex patterns
+                        val cleanedPattern = patternPart.trimEnd('^')
+                        if (cleanedPattern.contains('*') || cleanedPattern.contains('?') || cleanedPattern.startsWith('/')) continue
+
+                        val slashIdx = cleanedPattern.indexOf('/')
+                        if (slashIdx >= 0) {
+                            val hostPart = cleanedPattern.substring(0, slashIdx).substringBefore('^').substringBefore(':')
+                            val pathPart = cleanedPattern.substring(slashIdx).substringBefore('^').lowercase(Locale.ROOT)
+                            // Only store genuine path rules (length >= 4) so we NEVER turn ||site.com/ads into blocking site.com
+                            if (pathPart.length >= 4 && !pathPart.contains('^')) {
+                                val norm = normalizeValidDomain(hostPart) ?: continue
+                                val prefix = if (optMode == 1) "p3:" else "p:"
+                                result.add("$prefix$norm$pathPart")
+                            }
+                            continue
+                        }
+
+                        val hostCandidate = cleanedPattern.substringBefore('^').substringBefore(':')
+                        val norm = normalizeValidDomain(hostCandidate) ?: continue
+                        if (PROTECTED_ROOT_DOMAINS.contains(norm)) continue
+                        if (optMode == 1) {
+                            result.add("3p:$norm")
+                        } else {
+                            result.add(norm)
+                        }
+                    }
+                    // dnsmasq rules: address=/domain/, local=/domain/, server=/domain/
+                    line.startsWith("address=/", ignoreCase = true) -> {
+                        val norm = normalizeValidDomain(line.removePrefix("address=/").substringBefore('/')) ?: continue
+                        if (!PROTECTED_ROOT_DOMAINS.contains(norm)) result.add(norm)
+                    }
+                    line.startsWith("local=/", ignoreCase = true) -> {
+                        val norm = normalizeValidDomain(line.removePrefix("local=/").substringBefore('/')) ?: continue
+                        if (!PROTECTED_ROOT_DOMAINS.contains(norm)) result.add(norm)
+                    }
+                    line.startsWith("server=/", ignoreCase = true) -> {
+                        val norm = normalizeValidDomain(line.removePrefix("server=/").substringBefore('/')) ?: continue
+                        if (!PROTECTED_ROOT_DOMAINS.contains(norm)) result.add(norm)
+                    }
+                    // Hosts file entries: 0.0.0.0 ads.example.com / 127.0.0.1 ads.example.com
+                    line.startsWith("0.0.0.0 ") || line.startsWith("127.0.0.1 ") ||
+                        line.startsWith("0.0.0.0\t") || line.startsWith("127.0.0.1\t") ||
+                        line.startsWith("::1 ") || line.startsWith("::1\t") -> {
+                        val hostToken = line.split(Regex("\\s+")).getOrNull(1)?.substringBefore('#')?.trim()
+                        val norm = normalizeValidDomain(hostToken) ?: continue
+                        if (!PROTECTED_ROOT_DOMAINS.contains(norm)) result.add(norm)
+                    }
+                    // Skip URL-prefix rules (|http://..., http://...) so we never kill the entire domain of a specific URL
+                    line.startsWith("|") || line.startsWith("http://", ignoreCase = true) || line.startsWith("https://", ignoreCase = true) -> {
+                        continue
+                    }
+                    // Wildcard domain entry (*.ads.example.com or .ads.example.com) with no path or unsafe options
+                    (line.startsWith("*.") || line.startsWith(".")) && !line.contains('/') -> {
+                        val dollarIdx = line.indexOf('$')
+                        val patternPart = if (dollarIdx >= 0) line.substring(0, dollarIdx) else line
+                        val optionsPart = if (dollarIdx >= 0) line.substring(dollarIdx + 1) else null
+                        val optMode = analyzeFilterOptions(optionsPart)
+                        if (optMode < 0) continue
+                        val norm = normalizeValidDomain(patternPart.substringBefore('^')) ?: continue
+                        if (PROTECTED_ROOT_DOMAINS.contains(norm)) continue
+                        if (optMode == 1) result.add("3p:$norm") else result.add(norm)
+                    }
+                    // Plain bare domain lists (e.g. OISD, Hagezi plain domains)
+                    else -> {
+                        if (line.contains('$') || line.contains('/') || line.contains('*') || line.contains('^')) continue
+                        val noComment = line.substringBefore(" #").substringBefore(" !").trim()
+                        if (noComment.contains(' ')) continue
+                        val norm = normalizeValidDomain(noComment) ?: continue
+                        if (!PROTECTED_ROOT_DOMAINS.contains(norm)) result.add(norm)
+                    }
                 }
             }
             return result

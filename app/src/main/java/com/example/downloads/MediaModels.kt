@@ -96,4 +96,14 @@ sealed interface LocalViewerTarget {
         val uri: Uri,
         override val title: String
     ) : LocalViewerTarget
+
+    data class TextUri(
+        val uri: Uri,
+        override val title: String
+    ) : LocalViewerTarget
+
+    data class PdfUri(
+        val uri: Uri,
+        override val title: String
+    ) : LocalViewerTarget
 }

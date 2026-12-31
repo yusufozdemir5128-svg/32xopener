@@ -129,14 +129,14 @@ fun VideoPlayerScreen(
             ) {
                 Surface(
                     shape = RoundedCornerShape(9.dp),
-                    color = Color(0xFFD32F2F),
+                    color = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(32.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = Icons.Rounded.PlayArrow,
                             contentDescription = null,
-                            tint = Color.White,
+                            tint = MaterialTheme.colorScheme.onPrimary,
                             modifier = Modifier.size(20.dp)
                         )
                     }
@@ -169,8 +169,8 @@ fun VideoPlayerScreen(
                     Surface(
                         onClick = onRandomUnwatched,
                         shape = RoundedCornerShape(10.dp),
-                        color = Color(0xFFD32F2F).copy(alpha = 0.16f),
-                        border = BorderStroke(1.dp, Color(0xFFEF5350).copy(alpha = 0.45f)),
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.48f)),
                         modifier = Modifier
                             .height(36.dp)
                             .testTag("vp_random_button")
@@ -183,13 +183,13 @@ fun VideoPlayerScreen(
                             Icon(
                                 imageVector = Icons.Rounded.Shuffle,
                                 contentDescription = stringResource(R.string.video_player_random),
-                                tint = Color(0xFFEF5350),
+                                tint = MaterialTheme.colorScheme.primary,
                                 modifier = Modifier.size(16.dp)
                             )
                             Text(
                                 text = stringResource(R.string.video_player_random_short),
                                 style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                color = Color(0xFFEF5350),
+                                color = MaterialTheme.colorScheme.primary,
                                 maxLines = 1
                             )
                         }
@@ -252,7 +252,7 @@ fun VideoPlayerScreen(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center
                 ) {
-                    CircularProgressIndicator(color = Color(0xFFEF5350))
+                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                 }
             }
             videos.isEmpty() -> {
@@ -337,7 +337,10 @@ private fun VideoGalleryCard(
                         .fillMaxSize()
                         .background(
                             Brush.verticalGradient(
-                                colors = listOf(Color(0xFF2B1B1D), Color(0xFF17171C))
+                                colors = listOf(
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                                    Color(0xFF17171C)
+                                )
                             )
                         ),
                     contentAlignment = Alignment.Center
@@ -345,7 +348,7 @@ private fun VideoGalleryCard(
                     Icon(
                         imageVector = Icons.Rounded.Movie,
                         contentDescription = null,
-                        tint = Color(0xFFEF5350).copy(alpha = 0.72f),
+                        tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.78f),
                         modifier = Modifier.size(46.dp)
                     )
                 }
@@ -392,7 +395,7 @@ private fun VideoGalleryCard(
                         .padding(9.dp)
                         .size(12.dp)
                         .clip(CircleShape)
-                        .background(Color(0xFFFF3B30))
+                        .background(MaterialTheme.colorScheme.primary)
                         .border(1.5.dp, Color.Black.copy(alpha = 0.75f), CircleShape)
                         .testTag("vp_unwatched_dot")
                 )
@@ -417,14 +420,14 @@ private fun EmptyVideoFolderState(
     ) {
         Surface(
             shape = CircleShape,
-            color = Color(0xFFD32F2F).copy(alpha = 0.14f),
+            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
             modifier = Modifier.size(72.dp)
         ) {
             Box(contentAlignment = Alignment.Center) {
                 Icon(
                     imageVector = Icons.Rounded.VideoLibrary,
                     contentDescription = null,
-                    tint = Color(0xFFEF5350),
+                    tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(34.dp)
                 )
             }
@@ -447,8 +450,8 @@ private fun EmptyVideoFolderState(
         Button(
             onClick = onClick,
             colors = ButtonDefaults.buttonColors(
-                containerColor = Color(0xFFD32F2F),
-                contentColor = Color.White
+                containerColor = MaterialTheme.colorScheme.primary,
+                contentColor = MaterialTheme.colorScheme.onPrimary
             ),
             modifier = Modifier.testTag("vp_empty_pick_folder_button")
         ) {
