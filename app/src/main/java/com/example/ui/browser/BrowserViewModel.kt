@@ -383,7 +383,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             val autoEnabled = repository.autoUpdateProviders.value
             val stale = repository.adBlockProviders.value.filter {
                 if (!it.enabled) return@filter false
-                val needsInitialFetch = it.lastUpdatedAt == 0L && it.domainCount == 0
+                val needsInitialFetch = it.lastUpdatedAt == 0L
                 needsInitialFetch || (autoEnabled && now - it.lastUpdatedAt > staleThresholdMs)
             }
             if (stale.isEmpty()) return@launch
@@ -2467,24 +2467,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             updatedSet.remove(host)
         }
         repository.updateAdBlockSettings(current.copy(whitelistedHosts = updatedSet))
-        reloadActiveIfWeb()
-    }
-
-    fun toggleAllowedResourceHost(rawHost: String) {
-        val host = rawHost.trim().lowercase(Locale.ROOT).removePrefix("www.").trimEnd('.')
-        if (host.isEmpty()) return
-        val current = repository.adBlockSettings.value
-        val updatedSet = current.allowedResourceHosts.toMutableSet()
-        val nowAllowed = updatedSet.add(host)
-        if (!nowAllowed) {
-            updatedSet.remove(host)
-        }
-        repository.updateAdBlockSettings(current.copy(allowedResourceHosts = updatedSet))
-        _events.tryEmit(
-            BrowserUiEvent.ShowMessage(
-                if (nowAllowed) "İzin verildi: $host" else "Tekrar engellendi: $host"
-            )
-        )
         reloadActiveIfWeb()
     }
 

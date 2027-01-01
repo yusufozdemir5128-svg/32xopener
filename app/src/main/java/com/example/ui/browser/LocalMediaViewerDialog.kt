@@ -76,7 +76,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import android.webkit.CookieManager
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
@@ -182,35 +184,52 @@ fun LocalMediaViewerOverlay(
                     loadTimestamps = loadTimestamps,
                     onSaveTimestamp = onSaveTimestamp,
                     onDeleteTimestamp = onDeleteTimestamp,
+                    localVideoUri = target.uri,
                     modifier = playerPaddingModifier
                 )
             }
             is LocalViewerTarget.RemoteVideo -> {
                 val context = LocalContext.current
-                val player = remember(target.url) {
-                    val cookies = runCatching { CookieManager.getInstance().getCookie(target.url) }.getOrNull()
-                    val headers = HashMap<String, String>()
-                    if (!target.userAgent.isNullOrBlank()) headers["User-Agent"] = target.userAgent
-                    if (!cookies.isNullOrBlank()) headers["Cookie"] = cookies
-                    if (target.pageUrl.isNotBlank()) headers["Referer"] = target.pageUrl
-                    val httpFactory = DefaultHttpDataSource.Factory()
-                        .setAllowCrossProtocolRedirects(true)
-                        .setDefaultRequestProperties(headers)
-                    val mediaItem = MediaItem.Builder()
-                        .setUri(target.url)
-                        .apply {
-                            if (target.mimeType.isNotBlank()) setMimeType(target.mimeType)
+                val remotePlayerBuilder = remember(target.url, target.pageUrl, target.userAgent, target.mimeType) {
+                    { previewMode: Boolean ->
+                        val cookies = runCatching { CookieManager.getInstance().getCookie(target.url) }.getOrNull()
+                        val headers = HashMap<String, String>()
+                        if (!target.userAgent.isNullOrBlank()) headers["User-Agent"] = target.userAgent
+                        if (!cookies.isNullOrBlank()) headers["Cookie"] = cookies
+                        if (target.pageUrl.isNotBlank()) headers["Referer"] = target.pageUrl
+                        val httpFactory = DefaultHttpDataSource.Factory()
+                            .setAllowCrossProtocolRedirects(true)
+                            .setDefaultRequestProperties(headers)
+                        val mediaItem = MediaItem.Builder()
+                            .setUri(target.url)
+                            .apply {
+                                if (target.mimeType.isNotBlank()) setMimeType(target.mimeType)
+                            }
+                            .build()
+                        val builder = ExoPlayer.Builder(context)
+                            .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
+                        if (previewMode) {
+                            builder.setLoadControl(
+                                DefaultLoadControl.Builder()
+                                    .setBufferDurationsMs(1_500, 3_000, 250, 500)
+                                    .build()
+                            )
                         }
-                        .build()
-                    ExoPlayer.Builder(context)
-                        .setMediaSourceFactory(DefaultMediaSourceFactory(httpFactory))
-                        .build()
-                        .apply {
-                            setMediaItem(mediaItem)
-                            prepare()
-                            playWhenReady = true
-                        }
+                        builder.build()
+                            .apply {
+                                setMediaItem(mediaItem)
+                                if (previewMode) {
+                                    volume = 0f
+                                    playWhenReady = false
+                                    setSeekParameters(SeekParameters.CLOSEST_SYNC)
+                                } else {
+                                    playWhenReady = true
+                                }
+                                prepare()
+                            }
+                    }
                 }
+                val player = remember(target.url) { remotePlayerBuilder(false) }
                 DisposableEffect(player) {
                     onDispose { player.release() }
                 }
@@ -223,18 +242,22 @@ fun LocalMediaViewerOverlay(
                     loadTimestamps = loadTimestamps,
                     onSaveTimestamp = onSaveTimestamp,
                     onDeleteTimestamp = onDeleteTimestamp,
+                    previewPlayerFactory = { remotePlayerBuilder(true) },
                     modifier = playerPaddingModifier
                 )
             }
             is LocalViewerTarget.Media3Offline -> {
                 val context = LocalContext.current
                 var loadError by remember { mutableStateOf(false) }
-                val player = remember(target.requestId) {
-                    val download = runCatching {
+                val downloadRecord = remember(target.requestId) {
+                    runCatching {
                         Media3DownloadInfra.getDownloadManager(context)
                             .downloadIndex
                             .getDownload(target.requestId)
                     }.getOrNull()
+                }
+                val player = remember(target.requestId) {
+                    val download = downloadRecord
                     if (download == null) {
                         loadError = true
                         null
@@ -272,6 +295,28 @@ fun LocalMediaViewerOverlay(
                         loadTimestamps = loadTimestamps,
                         onSaveTimestamp = onSaveTimestamp,
                         onDeleteTimestamp = onDeleteTimestamp,
+                        previewPlayerFactory = downloadRecord?.let { download ->
+                            {
+                                val cacheFactory = Media3DownloadInfra.getReadOnlyCacheDataSourceFactory(context)
+                                ExoPlayer.Builder(context)
+                                    .setMediaSourceFactory(
+                                        DefaultMediaSourceFactory(context).setDataSourceFactory(cacheFactory)
+                                    )
+                                    .setLoadControl(
+                                        DefaultLoadControl.Builder()
+                                            .setBufferDurationsMs(1_500, 3_000, 250, 500)
+                                            .build()
+                                    )
+                                    .build()
+                                    .apply {
+                                        setMediaItem(download.request.toMediaItem())
+                                        volume = 0f
+                                        playWhenReady = false
+                                        setSeekParameters(SeekParameters.CLOSEST_SYNC)
+                                        prepare()
+                                    }
+                            }
+                        },
                         modifier = playerPaddingModifier
                     )
                 }

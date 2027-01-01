@@ -54,8 +54,6 @@
     <string name="ad_block_reset_stats">Sıfırla</string>
     <string name="ad_block_site_whitelist">Bu sitede izin ver</string>
     <string name="ad_block_site_allowed">Bu sitede kapalı</string>
-    <string name="ad_block_allow_host_desc">İzin ver</string>
-    <string name="ad_block_reblock_host_desc">Tekrar engelle</string>
     <string name="site_vpn_label">VPN</string>
     <string name="site_vpn_auto">Oto</string>
     <string name="site_vpn_on">Açık</string>
@@ -129,6 +127,7 @@
     <string name="downloads_status_failed">Başarısız</string>
     <string name="downloads_action_open">Aç</string>
     <string name="downloads_action_play">Oynat</string>
+    <string name="downloads_action_visit">Visit</string>
     <string name="downloads_action_share">Paylaş</string>
     <string name="downloads_action_pause">Duraklat</string>
     <string name="downloads_action_resume">Devam et</string>

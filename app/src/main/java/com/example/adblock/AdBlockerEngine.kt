@@ -95,22 +95,18 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
             requestHeaders = requestHeaders
         )
 
-        // Check user-allowed individual resource hosts
-        if (AdBlockRuleEngine.matchesDomainSet(ctx.normalizedHost, current.allowedResourceHosts)) {
-            return false
-        }
-
         val rules = compiledRules
 
         // 1. $important block rules (highest precedence, matches uBlock Origin)
-        if (rules.importantByHost.isNotEmpty() && AdBlockRuleEngine.matchesScopedMap(ctx, rules.importantByHost)) {
+        if (rules.importantByHost.isNotEmpty() && AdBlockRuleEngine.matchesScopedMap(ctx, rules.importantByHost, isException = false)) {
             recordBlock(tabId, host)
             return true
         }
 
-        // 2. Respect ALL filter-list exception rules (@@||domain^ & @@||...$domain=...) BEFORE built-in & custom blocks
+        // 2. Respect ALL filter-list exception rules (@@||domain^, @@||...$domain=..., @@/path$domain=...) BEFORE built-in & custom blocks
         if (AdBlockRuleEngine.matchesDomainSet(ctx.normalizedHost, rules.exceptionDomains) ||
-            (rules.scopedExceptionByHost.isNotEmpty() && AdBlockRuleEngine.matchesScopedMap(ctx, rules.scopedExceptionByHost))
+            (rules.scopedExceptionByHost.isNotEmpty() && AdBlockRuleEngine.matchesScopedMap(ctx, rules.scopedExceptionByHost, isException = true)) ||
+            AdBlockRuleEngine.matchesGenericExceptions(ctx, rules)
         ) {
             return false
         }
@@ -121,8 +117,10 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
             return true
         }
 
-        // 4. Video stream protection: prevent generic/overbroad custom lists from silently killing real video streams
-        if (ctx.isVideoContentAsset && !ctx.isVideoAdHint) {
+        // 4. Protect real video APIs & same-site/known-CDN video streams from being broken by filter lists
+        val isProtectedVideo = (ctx.isVideoApiPath || (ctx.isVideoContentAsset && (ctx.isSameSiteToPage || ctx.isKnownVideoCdn))) &&
+            !ctx.isVideoAdHint
+        if (isProtectedVideo) {
             return false
         }
 
@@ -138,8 +136,8 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
             return true
         }
 
-        // 7. Full scoped uBlock/ABP/AdGuard rules ($domain=, $script, $xhr, $subdocument, $image, $media, *-paths)
-        if (rules.scopedBlockByHost.isNotEmpty() && AdBlockRuleEngine.matchesScopedMap(ctx, rules.scopedBlockByHost)) {
+        // 7. Full scoped uBlock/ABP/AdGuard rules ($domain=, $script, $xhr, $subdocument, $image, $media, *-paths, ^ boundaries)
+        if (rules.scopedBlockByHost.isNotEmpty() && AdBlockRuleEngine.matchesScopedMap(ctx, rules.scopedBlockByHost, isException = false)) {
             recordBlock(tabId, host)
             return true
         }
@@ -156,12 +154,35 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
             }
         }
 
-        // 9. Fast third-party ad/tracker path heuristic
+        // 9. Prevent unscoped generic/heuristic rules from accidentally killing unknown-CDN real video streams
+        if (ctx.isVideoContentAsset && !ctx.isVideoAdHint) {
+            return false
+        }
+
+        // 10. Domain-scoped & high-confidence generic URL/query rules (e.g. /_xa/*$domain=..., /preroll/*)
+        if (AdBlockRuleEngine.matchesGenericRules(ctx, rules)) {
+            recordBlock(tabId, host)
+            return true
+        }
+
+        // 11. Fast third-party ad/tracker path heuristic
         if (ctx.isThirdParty && isBlockedPath(ctx.lowerPath)) {
             recordBlock(tabId, host)
             return true
         }
         return false
+    }
+
+    fun buildCosmeticCssForHost(pageHost: String?): String? {
+        val current = settings
+        if (!current.enabled || !current.cosmeticEnabled) return null
+        val normalizedPageHost = pageHost?.lowercase(Locale.ROOT)?.let {
+            if (it.startsWith("www.")) it.substring(4) else it
+        }
+        if (normalizedPageHost != null && current.whitelistedHosts.contains(normalizedPageHost)) {
+            return null
+        }
+        return AdBlockRuleEngine.buildCosmeticCssForHost(normalizedPageHost, compiledRules)
     }
 
     fun shouldBlockPopup(
@@ -179,9 +200,6 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
         val host = uri.host?.lowercase(Locale.ROOT)?.removePrefix("www.") ?: return true
         val normalizedPageHost = pageHost?.lowercase(Locale.ROOT)?.removePrefix("www.")
         if (normalizedPageHost != null && current.whitelistedHosts.contains(normalizedPageHost)) {
-            return false
-        }
-        if (isHostAllowedNormalized(host, current.allowedResourceHosts)) {
             return false
         }
         if (isDomainBlocked(host)) return true
@@ -218,11 +236,6 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
 
     fun isDomainBlocked(rawHost: String): Boolean {
         return isDomainBlockedNormalized(rawHost.lowercase(Locale.ROOT))
-    }
-
-    private fun isHostAllowedNormalized(lowerHost: String, allowedHosts: Set<String>): Boolean {
-        val clean = lowerHost.trimEnd('.').let { if (it.startsWith("www.")) it.substring(4) else it }
-        return AdBlockRuleEngine.matchesDomainSet(clean, allowedHosts)
     }
 
     private fun isDomainBlockedNormalized(lowerHost: String): Boolean {
@@ -2502,6 +2515,17 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
             "tsyndicate.com",
             "syndication.realsrv.com",
             "syndication.exdynsrv.com",
+            "adtng.com",
+            "magsrv.com",
+            "pemsrv.com",
+            "twinrdsrv.com",
+            "twinrdsyn.com",
+            "optinadsystem.com",
+            "adsco.re",
+            "popunder.net",
+            "bidgear.com",
+            "jads.co",
+            "juicyads.net",
             "syndication.exosrv.com",
             "exdynsrv.com",
             "a.exdynsrv.com",

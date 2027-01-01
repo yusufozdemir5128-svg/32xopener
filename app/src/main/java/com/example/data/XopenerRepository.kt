@@ -109,13 +109,15 @@ class XopenerRepository(context: Context) {
 
     private fun loadAdBlockSettings(): AdBlockSettings {
         val whitelist = prefs.getStringSet(KEY_ADBLOCK_WHITELIST, emptySet())?.toSet() ?: emptySet()
-        val allowedResources = prefs.getStringSet(KEY_ADBLOCK_ALLOWED_HOSTS, emptySet())?.toSet() ?: emptySet()
+        if (prefs.contains(KEY_ADBLOCK_ALLOWED_HOSTS)) {
+            prefs.edit().remove(KEY_ADBLOCK_ALLOWED_HOSTS).apply()
+        }
         return AdBlockSettings(
             enabled = prefs.getBoolean(KEY_ADBLOCK_ENABLED, true),
             cosmeticEnabled = prefs.getBoolean(KEY_ADBLOCK_COSMETIC, true),
             popupBlockEnabled = prefs.getBoolean(KEY_ADBLOCK_POPUP, true),
             whitelistedHosts = whitelist,
-            allowedResourceHosts = allowedResources
+            allowedResourceHosts = emptySet()
         )
     }
 
@@ -542,13 +544,9 @@ class XopenerRepository(context: Context) {
         if (prefs.getInt(KEY_ADBLOCK_FILTER_VERSION, 0) >= CURRENT_FILTER_PARSER_VERSION) {
             return false
         }
-        providersDir.listFiles()?.forEach { f ->
-            if (f.isFile && f.name.endsWith(".txt")) {
-                runCatching { f.delete() }
-            }
-        }
+        // Keep existing cached files active so ad blocking stays live while fresh v5 rules download in background
         val resetList = _adBlockProviders.value.map { p ->
-            p.copy(domainCount = 0, lastUpdatedAt = 0L)
+            p.copy(lastUpdatedAt = 0L)
         }
         _adBlockProviders.value = resetList
         saveProviders(resetList)
@@ -726,8 +724,8 @@ class XopenerRepository(context: Context) {
         queue.add(startApiUrl)
         val fileUrls = LinkedHashSet<String>()
         var dirsScanned = 0
-        val maxDirs = 8
-        val maxFiles = 24
+        val maxDirs = 10
+        val maxFiles = 30
         var sawValidResponse = false
 
         while (queue.isNotEmpty() && dirsScanned < maxDirs && fileUrls.size < maxFiles) {
@@ -796,7 +794,7 @@ class XopenerRepository(context: Context) {
 
     private fun resolveFilterDomainsFlexible(cleanUrl: String): Set<String> {
         val domains = HashSet<String>()
-        val maxTotal = 150_000
+        val maxTotal = 180_000
         val noFragOrQuery = cleanUrl.substringBefore('#').substringBefore('?').trimEnd('/')
 
         // 0. GitHub Gist URL: https://gist.github.com/{user}/{gistId} or /{gistId}
@@ -1015,9 +1013,9 @@ class XopenerRepository(context: Context) {
             .putBoolean(KEY_ADBLOCK_COSMETIC, settings.cosmeticEnabled)
             .putBoolean(KEY_ADBLOCK_POPUP, settings.popupBlockEnabled)
             .putStringSet(KEY_ADBLOCK_WHITELIST, settings.whitelistedHosts)
-            .putStringSet(KEY_ADBLOCK_ALLOWED_HOSTS, settings.allowedResourceHosts)
+            .remove(KEY_ADBLOCK_ALLOWED_HOSTS)
             .apply()
-        _adBlockSettings.value = settings
+        _adBlockSettings.value = settings.copy(allowedResourceHosts = emptySet())
     }
 
     fun getTotalBlockedPersisted(): Long = prefs.getLong(KEY_TOTAL_BLOCKED, 0L)
@@ -1530,9 +1528,6 @@ class XopenerRepository(context: Context) {
         val whitelistArr = JSONArray().apply {
             adSettings.whitelistedHosts.forEach { put(it) }
         }
-        val allowedHostsArr = JSONArray().apply {
-            adSettings.allowedResourceHosts.forEach { put(it) }
-        }
         val providersArr = JSONArray()
         _adBlockProviders.value.forEach { provider ->
             val domainFile = File(providersDir, "${provider.id}.txt")
@@ -1557,7 +1552,6 @@ class XopenerRepository(context: Context) {
             put("cosmeticEnabled", adSettings.cosmeticEnabled)
             put("popupBlockEnabled", adSettings.popupBlockEnabled)
             put("whitelistedHosts", whitelistArr)
-            put("allowedResourceHosts", allowedHostsArr)
             put("providers", providersArr)
         }
 
@@ -1745,25 +1739,18 @@ class XopenerRepository(context: Context) {
                     if (host.isNotEmpty()) whitelist.add(host)
                 }
             }
-            val allowedResources = HashSet<String>()
-            ab.optJSONArray("allowedResourceHosts")?.let { arr ->
-                for (i in 0 until arr.length()) {
-                    val host = arr.optString(i).trim()
-                    if (host.isNotEmpty()) allowedResources.add(host)
-                }
-            }
             val settings = AdBlockSettings(
                 enabled = ab.optBoolean("enabled", true),
                 cosmeticEnabled = ab.optBoolean("cosmeticEnabled", true),
                 popupBlockEnabled = ab.optBoolean("popupBlockEnabled", true),
                 whitelistedHosts = whitelist,
-                allowedResourceHosts = allowedResources
+                allowedResourceHosts = emptySet()
             )
             editor.putBoolean(KEY_ADBLOCK_ENABLED, settings.enabled)
                 .putBoolean(KEY_ADBLOCK_COSMETIC, settings.cosmeticEnabled)
                 .putBoolean(KEY_ADBLOCK_POPUP, settings.popupBlockEnabled)
                 .putStringSet(KEY_ADBLOCK_WHITELIST, settings.whitelistedHosts)
-                .putStringSet(KEY_ADBLOCK_ALLOWED_HOSTS, settings.allowedResourceHosts)
+                .remove(KEY_ADBLOCK_ALLOWED_HOSTS)
             _adBlockSettings.value = settings
 
             ab.optJSONArray("providers")?.let { arr ->
@@ -1959,7 +1946,7 @@ class XopenerRepository(context: Context) {
         private const val KEY_ADBLOCK_ALLOWED_HOSTS = "adblock_allowed_hosts"
         private const val KEY_ADBLOCK_PROVIDERS = "adblock_providers_json"
         private const val KEY_ADBLOCK_FILTER_VERSION = "adblock_filter_parser_version"
-        private const val CURRENT_FILTER_PARSER_VERSION = 3
+        private const val CURRENT_FILTER_PARSER_VERSION = 5
         private const val KEY_TOTAL_BLOCKED = "adblock_total_blocked"
         private const val KEY_HISTORY_JSON = "browsing_history_json"
         private const val KEY_LAST_BOOKMARK_CATALOG_ID = "last_bookmark_catalog_id"

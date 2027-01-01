@@ -949,7 +949,6 @@ fun BrowserScreen(
             onToggleCosmetic = { viewModel.setCosmeticFilterEnabled(it) },
             onTogglePopup = { viewModel.setPopupBlockEnabled(it) },
             onToggleSiteWhitelist = { viewModel.toggleCurrentSiteWhitelist() },
-            onToggleAllowedResourceHost = { host -> viewModel.toggleAllowedResourceHost(host) },
             onResetStats = { viewModel.resetAdBlockStats() }
         )
     }
@@ -1348,7 +1347,12 @@ fun BrowserScreen(
                 }
             },
             onDeleteRecord = { record -> viewModel.downloadManager.removeDownload(record) },
-            onClearCompleted = { viewModel.downloadManager.clearCompleted() }
+            onClearCompleted = { viewModel.downloadManager.clearCompleted() },
+            onVisitRecord = { url ->
+                viewModel.setShowDownloadsScreen(false)
+                viewModel.closeVideoPlayerTab()
+                viewModel.openNewTab(url, makeActive = true)
+            }
         )
     }
 

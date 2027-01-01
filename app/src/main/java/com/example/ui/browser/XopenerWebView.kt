@@ -441,6 +441,11 @@ fun createConfiguredWebView(
             // Never run ad blocker or stream detection inside the local Xopener home screen
             if (tab.isHome) return null
 
+            // Keep currentPageHost synced immediately on main-frame navigations/redirects (avoids stale host race)
+            if (req.isForMainFrame && !host.isNullOrBlank()) {
+                currentPageHost = host.removePrefix("www.")
+            }
+
             val shouldBlock = viewModel.adBlocker.shouldBlockRequest(
                 tabId = tab.id,
                 requestUri = uri,
@@ -600,6 +605,7 @@ fun createConfiguredWebView(
                 currentPageHost = runCatching {
                     Uri.parse(url).host?.lowercase(Locale.ROOT)?.removePrefix("www.")
                 }.getOrNull()
+                injectPageEnhancements(view, url, currentPageHost, viewModel, tab.isHome)
                 viewModel.onTabUrlChanged(
                     tabId = tab.id,
                     url = url,
@@ -1295,6 +1301,25 @@ private fun injectPageEnhancements(
 
     if (settings.enabled && settings.cosmeticEnabled && !isWhitelisted) {
         view.evaluateJavascript(AdBlockerEngine.COSMETIC_FILTER_JS, null)
+        val siteCss = viewModel.adBlocker.buildCosmeticCssForHost(pageHost)
+        if (!siteCss.isNullOrEmpty()) {
+            val quotedCss = org.json.JSONObject.quote(siteCss)
+            val injectSiteCssJs = """
+                (function(){
+                  try {
+                    var css = $quotedCss;
+                    var el = document.getElementById('__xop_site_cosmetic');
+                    if (!el) {
+                      el = document.createElement('style');
+                      el.id = '__xop_site_cosmetic';
+                      (document.head || document.documentElement).appendChild(el);
+                    }
+                    if (el.textContent !== css) el.textContent = css;
+                  } catch(e){}
+                })();
+            """.trimIndent()
+            view.evaluateJavascript(injectSiteCssJs, null)
+        }
     }
     if (settings.enabled && settings.popupBlockEnabled && !isWhitelisted) {
         view.evaluateJavascript(AdBlockerEngine.POPUP_GUARD_JS, null)

@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.VideoLibrary
@@ -53,6 +54,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -94,7 +96,8 @@ fun DownloadsScreen(
     onResumeRecord: (DownloadRecord) -> Unit,
     onRetryRecord: (DownloadRecord) -> Unit,
     onDeleteRecord: (DownloadRecord) -> Unit,
-    onClearCompleted: () -> Unit
+    onClearCompleted: () -> Unit,
+    onVisitRecord: (String) -> Unit = {}
 ) {
     BackHandler { onClose() }
 
@@ -293,6 +296,7 @@ fun DownloadsScreen(
                     DownloadItemCard(
                         record = record,
                         onOpen = { onOpenRecord(record) },
+                        onVisit = onVisitRecord,
                         onShare = { onShareRecord(record) },
                         onPause = { onPauseRecord(record) },
                         onResume = { onResumeRecord(record) },
@@ -309,6 +313,7 @@ fun DownloadsScreen(
 private fun DownloadItemCard(
     record: DownloadRecord,
     onOpen: () -> Unit,
+    onVisit: (String) -> Unit,
     onShare: () -> Unit,
     onPause: () -> Unit,
     onResume: () -> Unit,
@@ -350,6 +355,16 @@ private fun DownloadItemCard(
     val isPaused = record.status == DownloadStatus.PAUSED
     val isFailed = record.status == DownloadStatus.FAILED
     val isPlayable = isCompleted && (record.backend == DownloadBackend.MEDIA3 || record.mimeType.startsWith("video/"))
+    val visitUrl = remember(record.referer, record.url) {
+        val ref = record.referer?.trim().orEmpty()
+        val direct = record.url.trim()
+        when {
+            ref.startsWith("http://", ignoreCase = true) || ref.startsWith("https://", ignoreCase = true) -> ref
+            direct.startsWith("http://", ignoreCase = true) || direct.startsWith("https://", ignoreCase = true) -> direct
+            else -> null
+        }
+    }
+    val primaryColor = MaterialTheme.colorScheme.primary
 
     Surface(
         shape = RoundedCornerShape(16.dp),
@@ -424,9 +439,43 @@ private fun DownloadItemCard(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
+                horizontalArrangement = Arrangement.Start,
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                if (visitUrl != null) {
+                    Surface(
+                        onClick = { onVisit(visitUrl) },
+                        shape = RoundedCornerShape(999.dp),
+                        color = primaryColor.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, primaryColor.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("download_visit_${record.id}")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Public,
+                                contentDescription = null,
+                                tint = primaryColor,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.downloads_action_visit),
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = FontWeight.SemiBold,
+                                    letterSpacing = 0.2.sp
+                                ),
+                                color = primaryColor,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.weight(1f))
                 if (isCompleted) {
                     TextButton(
                         onClick = onOpen,

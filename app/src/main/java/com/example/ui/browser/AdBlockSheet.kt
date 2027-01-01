@@ -18,7 +18,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Block
-import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -32,7 +31,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -40,8 +38,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import com.example.R
 import androidx.compose.foundation.BorderStroke
@@ -70,7 +66,6 @@ fun AdBlockSheet(
     onToggleCosmetic: (Boolean) -> Unit,
     onTogglePopup: (Boolean) -> Unit,
     onToggleSiteWhitelist: () -> Unit,
-    onToggleAllowedResourceHost: (String) -> Unit = {},
     onResetStats: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -302,9 +297,7 @@ fun AdBlockSheet(
                     }
                 }
 
-                val displayedHosts = (stats.recentBlockedHosts + settings.allowedResourceHosts.sorted())
-                    .distinctBy { it.lowercase().removePrefix("www.").trimEnd('.') }
-                    .take(24)
+                val displayedHosts = stats.recentBlockedHosts.distinct().take(24)
 
                 if (displayedHosts.isEmpty()) {
                     Text(
@@ -313,56 +306,36 @@ fun AdBlockSheet(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 } else {
-                    val allowDesc = stringResource(R.string.ad_block_allow_host_desc)
-                    val reblockDesc = stringResource(R.string.ad_block_reblock_host_desc)
-                    val allowedGreen = Color(0xFF22C55E)
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         displayedHosts.forEach { host ->
-                            val normHost = host.lowercase().removePrefix("www.").trimEnd('.')
-                            val isAllowed = settings.allowedResourceHosts.any { allowed ->
-                                normHost == allowed || normHost.endsWith(".$allowed")
-                            }
-                            val bgColor = if (isAllowed) {
-                                allowedGreen.copy(alpha = 0.16f)
-                            } else {
-                                MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f)
-                            }
-                            val fgColor = if (isAllowed) allowedGreen else MaterialTheme.colorScheme.error
-                            val borderColor = if (isAllowed) {
-                                allowedGreen.copy(alpha = 0.55f)
-                            } else {
-                                MaterialTheme.colorScheme.error.copy(alpha = 0.35f)
-                            }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 modifier = Modifier
-                                    .minimumInteractiveComponentSize()
                                     .clip(RoundedCornerShape(8.dp))
-                                    .background(bgColor)
-                                    .border(0.75.dp, borderColor, RoundedCornerShape(8.dp))
-                                    .clickable { onToggleAllowedResourceHost(normHost) }
-                                    .semantics {
-                                        contentDescription = if (isAllowed) "$host - $reblockDesc" else "$host - $allowDesc"
-                                    }
-                                    .testTag("adblock_recent_host_$normHost")
-                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                                    .background(MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f))
+                                    .border(
+                                        0.75.dp,
+                                        MaterialTheme.colorScheme.error.copy(alpha = 0.35f),
+                                        RoundedCornerShape(8.dp)
+                                    )
+                                    .padding(horizontal = 8.dp, vertical = 5.dp)
                             ) {
                                 Icon(
-                                    imageVector = if (isAllowed) Icons.Rounded.CheckCircle else Icons.Rounded.Block,
+                                    imageVector = Icons.Rounded.Block,
                                     contentDescription = null,
-                                    tint = fgColor,
+                                    tint = MaterialTheme.colorScheme.error,
                                     modifier = Modifier.size(13.dp)
                                 )
                                 Text(
                                     text = host,
                                     style = MaterialTheme.typography.labelSmall.copy(
-                                        fontWeight = if (isAllowed) FontWeight.SemiBold else FontWeight.Medium
+                                        fontWeight = FontWeight.Medium
                                     ),
-                                    color = fgColor,
+                                    color = MaterialTheme.colorScheme.error,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
