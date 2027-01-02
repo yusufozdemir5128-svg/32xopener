@@ -156,7 +156,9 @@ internal object AdBlockRuleEngine {
         "amazon.com", "amazonaws.com", "cloudfront.net", "akamaihd.net", "akamaized.net", "fastly.net",
         "hcaptcha.com", "recaptcha.net", "netflix.com", "nflxvideo.net",
         "discord.com", "discordapp.com", "discordapp.net", "telegram.org", "t.me",
-        "tiktok.com", "tiktokcdn.com", "vimeo.com", "vimeocdn.com", "dailymotion.com", "dmcdn.net",
+        "tiktok.com", "tiktokcdn.com", "tiktokcdn-eu.com", "tiktokcdn-us.com", "tiktokv.com",
+        "ttwstatic.com", "ibytedtos.com", "ibyteimg.com", "byteoversea.com", "muscdn.com",
+        "vimeo.com", "vimeocdn.com", "dailymotion.com", "dmcdn.net",
         "jquery.com", "code.jquery.com", "bootstrapcdn.com", "fontawesome.com", "use.fontawesome.com",
         "stripe.com", "paypal.com", "paypalobjects.com", "shopify.com", "wordpress.com", "wp.com",
         // Common legitimate video player libraries & streaming CDNs
@@ -1336,6 +1338,17 @@ internal object AdBlockRuleEngine {
             ?.lowercase(Locale.ROOT)
         val accept = getHeaderIgnoreCase(requestHeaders, "Accept", "accept")
             ?.lowercase(Locale.ROOT)
+        val originHeader = getHeaderIgnoreCase(requestHeaders, "Origin", "origin")
+            ?.takeIf { it.isNotBlank() && it != "null" }
+        val responseHeaders = if (originHeader != null) {
+            HashMap(BLOCKED_HEADERS).apply {
+                put("Access-Control-Allow-Origin", originHeader)
+                put("Access-Control-Allow-Credentials", "true")
+                put("Vary", "Origin")
+            }
+        } else {
+            BLOCKED_HEADERS
+        }
 
         // 1. Safe google.ima surrogate so IMA-gated video players resume content instantly
         if (host.endsWith("imasdk.googleapis.com") && path.contains("ima")) {
@@ -1344,7 +1357,7 @@ internal object AdBlockRuleEngine {
                 "UTF-8",
                 200,
                 "OK",
-                BLOCKED_HEADERS,
+                responseHeaders,
                 ByteArrayInputStream(GOOGLE_IMA_STUB_BYTES)
             )
         }
@@ -1356,7 +1369,7 @@ internal object AdBlockRuleEngine {
                 "UTF-8",
                 200,
                 "OK",
-                BLOCKED_HEADERS,
+                responseHeaders,
                 ByteArrayInputStream(NOOP_JS_BYTES)
             )
         }
@@ -1368,7 +1381,7 @@ internal object AdBlockRuleEngine {
                 "UTF-8",
                 200,
                 "OK",
-                BLOCKED_HEADERS,
+                responseHeaders,
                 ByteArrayInputStream(EMPTY_JSON_BYTES)
             )
         }
@@ -1383,7 +1396,7 @@ internal object AdBlockRuleEngine {
                 "UTF-8",
                 200,
                 "OK",
-                BLOCKED_HEADERS,
+                responseHeaders,
                 ByteArrayInputStream(EMPTY_VAST_BYTES)
             )
         }
@@ -1398,7 +1411,7 @@ internal object AdBlockRuleEngine {
                 null,
                 200,
                 "OK",
-                BLOCKED_HEADERS,
+                responseHeaders,
                 ByteArrayInputStream(TRANSPARENT_GIF_BYTES)
             )
         }
@@ -1409,7 +1422,7 @@ internal object AdBlockRuleEngine {
                 "UTF-8",
                 200,
                 "OK",
-                BLOCKED_HEADERS,
+                responseHeaders,
                 ByteArrayInputStream(EMPTY_BYTES)
             )
         }
@@ -1420,7 +1433,7 @@ internal object AdBlockRuleEngine {
                 "UTF-8",
                 200,
                 "OK",
-                BLOCKED_HEADERS,
+                responseHeaders,
                 ByteArrayInputStream(EMPTY_HTML_BYTES)
             )
         }
@@ -1430,7 +1443,7 @@ internal object AdBlockRuleEngine {
             "UTF-8",
             200,
             "OK",
-            BLOCKED_HEADERS,
+            responseHeaders,
             ByteArrayInputStream(EMPTY_BYTES)
         )
     }

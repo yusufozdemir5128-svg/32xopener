@@ -38,6 +38,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -55,6 +56,7 @@ import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FastRewind
@@ -105,6 +107,9 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
@@ -174,6 +179,10 @@ internal fun CustomVideoPlayerWithControls(
     loadTimestamps: (String) -> List<Long>,
     onSaveTimestamp: (String, Long) -> List<Long>,
     onDeleteTimestamp: (String, Long) -> List<Long>,
+    loadShorts: (String) -> List<com.example.data.VideoShortSegment> = { emptyList() },
+    onSaveShort: (com.example.data.VideoShortSegment) -> List<com.example.data.VideoShortSegment> = { emptyList() },
+    onDeleteShort: (String, String) -> List<com.example.data.VideoShortSegment> = { _, _ -> emptyList() },
+    displaySettings: com.example.data.VideoDisplaySettings = com.example.data.VideoDisplaySettings(),
     modifier: Modifier = Modifier,
     localVideoUri: Uri? = null,
     previewPlayerFactory: (() -> ExoPlayer?)? = null
@@ -200,7 +209,9 @@ internal fun CustomVideoPlayerWithControls(
 
     var showSpeedMenu by remember(videoKey) { mutableStateOf(false) }
     var showTimestampsPanel by remember(videoKey) { mutableStateOf(false) }
+    var showSegmentsPanel by remember(videoKey) { mutableStateOf(false) }
     var savedTimestamps by remember(videoKey) { mutableStateOf(loadTimestamps(videoKey)) }
+    var savedSegments by remember(videoKey) { mutableStateOf(loadShorts(videoKey)) }
 
     // YouTube-style multi-tap streak state:
     // Left half: 2nd tap = -5s, each extra tap = -5s
@@ -226,7 +237,7 @@ internal fun CustomVideoPlayerWithControls(
     var previewPlayerReady by remember(videoKey) { mutableStateOf(false) }
 
     val latestDurationMs by rememberUpdatedState(durationMs)
-    val latestShowTimestamps by rememberUpdatedState(showTimestampsPanel)
+    val latestShowTimestamps by rememberUpdatedState(showTimestampsPanel || showSegmentsPanel)
     val latestShowSpeedMenu by rememberUpdatedState(showSpeedMenu)
     val latestPreviewFactory by rememberUpdatedState(previewPlayerFactory)
 
@@ -371,8 +382,9 @@ internal fun CustomVideoPlayerWithControls(
         delay(25L)
     }
 
-    BackHandler(enabled = showTimestampsPanel) {
+    BackHandler(enabled = showTimestampsPanel || showSegmentsPanel) {
         showTimestampsPanel = false
+        showSegmentsPanel = false
         interactionTick++
     }
 
@@ -407,6 +419,22 @@ internal fun CustomVideoPlayerWithControls(
         player.addListener(listener)
         onDispose {
             player.removeListener(listener)
+        }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, player) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) {
+                if (player.isPlaying || player.playWhenReady) {
+                    player.pause()
+                    isPlaying = false
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
@@ -475,23 +503,11 @@ internal fun CustomVideoPlayerWithControls(
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val containerWidthPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
 
-        // Underlying ExoPlayer surface (zero XML controls, zero dim)
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                PlayerView(ctx).apply {
-                    this.player = player
-                    useController = false
-                    keepScreenOn = true
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                    )
-                }
-            },
-            update = { pv ->
-                if (pv.player !== player) pv.player = player
-            }
+        // Underlying ExoPlayer TextureView surface with real-time color grading & custom aspect ratio
+        FilteredVideoTextureSurface(
+            player = player,
+            displaySettings = displaySettings,
+            modifier = Modifier.fillMaxSize()
         )
 
         // Full-screen gesture layer: YouTube-style multi-tap streak + horizontal swipe-to-scrub
@@ -819,10 +835,48 @@ internal fun CustomVideoPlayerWithControls(
                         color = Color.Black.copy(alpha = 0.50f)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
+                            // 0. Shorts Segments Editor button (left of Timestamps List)
+                            IconButton(
+                                onClick = {
+                                    savedSegments = loadShorts(videoKey)
+                                    showTimestampsPanel = false
+                                    showSegmentsPanel = true
+                                    interactionTick++
+                                },
+                                modifier = Modifier.testTag("viewer_segments_button")
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ContentCut,
+                                        contentDescription = stringResource(R.string.shorts_editor_title),
+                                        tint = Color.White,
+                                        modifier = Modifier.size(21.dp)
+                                    )
+                                    if (savedSegments.isNotEmpty()) {
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .clip(CircleShape)
+                                                .background(primaryColor)
+                                                .padding(horizontal = 4.dp, vertical = 1.dp)
+                                        ) {
+                                            Text(
+                                                text = savedSegments.size.coerceAtMost(99).toString(),
+                                                color = MaterialTheme.colorScheme.onPrimary,
+                                                fontSize = 9.sp,
+                                                lineHeight = 10.sp,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
                             // 1. Saved Timestamps List button (left of Bookmark button)
                             IconButton(
                                 onClick = {
                                     savedTimestamps = loadTimestamps(videoKey)
+                                    showSegmentsPanel = false
                                     showTimestampsPanel = true
                                     interactionTick++
                                 },
@@ -1056,6 +1110,117 @@ internal fun CustomVideoPlayerWithControls(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(max = 420.dp)
+                        .navigationBarsPadding()
+                )
+            }
+        }
+
+        // Transparent tap-to-dismiss layer when the Shorts segments panel is open (keeps video bright)
+        if (showSegmentsPanel) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) {
+                        showSegmentsPanel = false
+                        interactionTick++
+                    }
+            )
+        }
+
+        // Modern multi-part Shorts segments editor (bottom sheet in portrait, right-side panel in landscape)
+        if (isLandscapeFullscreen) {
+            AnimatedVisibility(
+                visible = showSegmentsPanel,
+                enter = slideInHorizontally { it } + fadeIn(),
+                exit = slideOutHorizontally { it } + fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .fillMaxHeight()
+                    .widthIn(min = 320.dp, max = 380.dp)
+                    .padding(12.dp)
+            ) {
+                VideoSegmentsEditorCard(
+                    videoKey = videoKey,
+                    segments = savedSegments,
+                    currentPositionProvider = { player.currentPosition.coerceAtLeast(0L) },
+                    durationMs = durationMs,
+                    shape = RoundedCornerShape(20.dp),
+                    onSaveSegment = { seg ->
+                        savedSegments = onSaveShort(seg)
+                        Toast.makeText(
+                            context,
+                            context.getString(R.string.shorts_editor_saved_toast),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    },
+                    onDeleteSegment = { segId ->
+                        savedSegments = onDeleteShort(videoKey, segId)
+                    },
+                    onPreviewSegment = { seg ->
+                        seg.validParts.firstOrNull()?.let { p ->
+                            player.seekTo(p.startMs)
+                            currentPosMs = p.startMs
+                            showSegmentsPanel = false
+                            controlsVisible = true
+                            interactionTick++
+                        }
+                    },
+                    onClose = {
+                        showSegmentsPanel = false
+                        interactionTick++
+                    },
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .statusBarsPadding()
+                        .imePadding()
+                )
+            }
+        } else {
+            AnimatedVisibility(
+                visible = showSegmentsPanel,
+                enter = slideInVertically { it } + fadeIn(),
+                exit = slideOutVertically { it } + fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .imePadding()
+            ) {
+                VideoSegmentsEditorCard(
+                    videoKey = videoKey,
+                    segments = savedSegments,
+                    currentPositionProvider = { player.currentPosition.coerceAtLeast(0L) },
+                    durationMs = durationMs,
+                    shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp),
+                    onSaveSegment = { seg ->
+                        savedSegments = onSaveShort(seg)
+                        Toast.makeText(
+                            context,
+                            context.getString(R.string.shorts_editor_saved_toast),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    },
+                    onDeleteSegment = { segId ->
+                        savedSegments = onDeleteShort(videoKey, segId)
+                    },
+                    onPreviewSegment = { seg ->
+                        seg.validParts.firstOrNull()?.let { p ->
+                            player.seekTo(p.startMs)
+                            currentPosMs = p.startMs
+                            showSegmentsPanel = false
+                            controlsVisible = true
+                            interactionTick++
+                        }
+                    },
+                    onClose = {
+                        showSegmentsPanel = false
+                        interactionTick++
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 480.dp)
                         .navigationBarsPadding()
                 )
             }

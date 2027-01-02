@@ -103,7 +103,11 @@ fun LocalMediaViewerOverlay(
     onOpenUrlInBrowser: (String) -> Unit = {},
     loadTimestamps: (String) -> List<Long> = { emptyList() },
     onSaveTimestamp: (String, Long) -> List<Long> = { _, _ -> emptyList() },
-    onDeleteTimestamp: (String, Long) -> List<Long> = { _, _ -> emptyList() }
+    onDeleteTimestamp: (String, Long) -> List<Long> = { _, _ -> emptyList() },
+    loadShorts: (String) -> List<com.example.data.VideoShortSegment> = { emptyList() },
+    onSaveShort: (com.example.data.VideoShortSegment) -> List<com.example.data.VideoShortSegment> = { emptyList() },
+    onDeleteShort: (String, String) -> List<com.example.data.VideoShortSegment> = { _, _ -> emptyList() },
+    videoDisplaySettings: com.example.data.VideoDisplaySettings = com.example.data.VideoDisplaySettings()
 ) {
     val isVideoTarget = target is LocalViewerTarget.VideoUri ||
         target is LocalViewerTarget.RemoteVideo ||
@@ -184,6 +188,10 @@ fun LocalMediaViewerOverlay(
                     loadTimestamps = loadTimestamps,
                     onSaveTimestamp = onSaveTimestamp,
                     onDeleteTimestamp = onDeleteTimestamp,
+                    loadShorts = loadShorts,
+                    onSaveShort = onSaveShort,
+                    onDeleteShort = onDeleteShort,
+                    displaySettings = videoDisplaySettings,
                     localVideoUri = target.uri,
                     modifier = playerPaddingModifier
                 )
@@ -242,6 +250,10 @@ fun LocalMediaViewerOverlay(
                     loadTimestamps = loadTimestamps,
                     onSaveTimestamp = onSaveTimestamp,
                     onDeleteTimestamp = onDeleteTimestamp,
+                    loadShorts = loadShorts,
+                    onSaveShort = onSaveShort,
+                    onDeleteShort = onDeleteShort,
+                    displaySettings = videoDisplaySettings,
                     previewPlayerFactory = { remotePlayerBuilder(true) },
                     modifier = playerPaddingModifier
                 )
@@ -295,6 +307,10 @@ fun LocalMediaViewerOverlay(
                         loadTimestamps = loadTimestamps,
                         onSaveTimestamp = onSaveTimestamp,
                         onDeleteTimestamp = onDeleteTimestamp,
+                        loadShorts = loadShorts,
+                        onSaveShort = onSaveShort,
+                        onDeleteShort = onDeleteShort,
+                        displaySettings = videoDisplaySettings,
                         previewPlayerFactory = downloadRecord?.let { download ->
                             {
                                 val cacheFactory = Media3DownloadInfra.getReadOnlyCacheDataSourceFactory(context)

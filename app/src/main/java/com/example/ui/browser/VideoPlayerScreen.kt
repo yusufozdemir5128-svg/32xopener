@@ -40,7 +40,9 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Shuffle
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.VideoLibrary
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -49,6 +51,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -101,6 +104,9 @@ fun VideoPlayerScreen(
     onOpenVideo: (GalleryVideoItem) -> Unit,
     onRandomUnwatched: () -> Unit,
     onResetWatched: () -> Unit,
+    shortsCount: Int = 0,
+    onOpenShorts: () -> Unit = {},
+    onOpenDisplaySettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     BackHandler { onClose() }
@@ -171,6 +177,19 @@ fun VideoPlayerScreen(
 
                 if (folderUri != null) {
                     if (videos.isNotEmpty()) {
+                        // Video / Shorts Display Settings button (color grading + aspect ratio)
+                        IconButton(
+                            onClick = onOpenDisplaySettings,
+                            modifier = Modifier.testTag("vp_display_settings_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Tune,
+                                contentDescription = stringResource(R.string.vp_settings_title),
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+
                         // Compact unwatched / total ratio badge (e.g. 14/16)
                         Surface(
                             shape = RoundedCornerShape(10.dp),
@@ -284,36 +303,78 @@ fun VideoPlayerScreen(
         }
     }
 
-        // Floating Random pill button (bottom-right, like the detected video pill)
+        // Compact floating icon-only Random + Shorts buttons side-by-side (bottom-right)
         if (folderUri != null && videos.isNotEmpty()) {
-            Surface(
-                onClick = onRandomUnwatched,
-                shape = RoundedCornerShape(24.dp),
-                color = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
-                shadowElevation = 6.dp,
+            Row(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .navigationBarsPadding()
-                    .padding(end = 16.dp, bottom = 18.dp)
-                    .height(48.dp)
-                    .testTag("vp_random_button")
+                    .padding(end = 16.dp, bottom = 18.dp),
+                verticalAlignment = Alignment.Bottom,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 18.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                // Random icon-only compact button
+                Surface(
+                    onClick = onRandomUnwatched,
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                    shadowElevation = 6.dp,
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("vp_random_button")
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Shuffle,
-                        contentDescription = stringResource(R.string.video_player_random),
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Text(
-                        text = stringResource(R.string.video_player_random_short),
-                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                        maxLines = 1
-                    )
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Shuffle,
+                            contentDescription = stringResource(R.string.video_player_random),
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+
+                // Shorts icon-only button right next to Random, with count badge displayed on top
+                Box(contentAlignment = Alignment.TopCenter) {
+                    Surface(
+                        onClick = onOpenShorts,
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        contentColor = MaterialTheme.colorScheme.primary,
+                        border = BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)),
+                        shadowElevation = 6.dp,
+                        modifier = Modifier
+                            .padding(top = 8.dp)
+                            .size(48.dp)
+                            .testTag("vp_shorts_button")
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.Videocam,
+                                contentDescription = stringResource(R.string.shorts_button_label),
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
+
+                    // Count indicator sitting on top of the Shorts button
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary,
+                        shadowElevation = 2.dp,
+                        modifier = Modifier.testTag("vp_shorts_count_badge")
+                    ) {
+                        Text(
+                            text = shortsCount.coerceAtMost(999).toString(),
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontSize = 10.sp,
+                                lineHeight = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFeatureSettings = "tnum"
+                            ),
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.5.dp)
+                        )
+                    }
                 }
             }
         }

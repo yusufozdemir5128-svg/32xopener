@@ -339,4 +339,64 @@
     <string name="vpn_label_endpoint">Sunucu</string>
     <string name="vpn_label_allowed_ips">AllowedIPs</string>
     <string name="vpn_label_mtu">MTU</string>
+
+    <!-- Genel Kısayollar -->
+    <string name="action_close">Kapat</string>
+    <string name="action_delete">Sil</string>
+    <string name="action_save">Kaydet</string>
+
+    <!-- Hızlı Ayarlar Kısayol Kutucuğu -->
+    <string name="qs_vpn_tile_label">connect</string>
+    <string name="qs_vpn_on">Açık</string>
+    <string name="qs_vpn_off">Kapalı</string>
+    <string name="qs_vpn_connecting">Bağlanıyor…</string>
+    <string name="qs_vpn_no_profile">Profil yok</string>
+
+    <!-- Video Bölümleri & Dikey Shorts -->
+    <string name="shorts_button_label">Shorts</string>
+    <string name="shorts_editor_title">Shorts Bölümleri</string>
+    <string name="shorts_editor_count">%1$d bölüm</string>
+    <string name="shorts_editor_add">Ekle</string>
+    <string name="shorts_editor_create_first">İlk bölümü ekle</string>
+    <string name="shorts_editor_empty">Bu video için henüz bölüm oluşturulmadı.</string>
+    <string name="shorts_editor_name_hint">Bölüm adı (ör. Kamptaki kaza)</string>
+    <string name="shorts_editor_start">Başlangıç</string>
+    <string name="shorts_editor_end">Bitiş</string>
+    <string name="shorts_editor_use_now">Şu anki süreyi al</string>
+    <string name="shorts_editor_add_part">Ek süre aralığı ekle</string>
+    <string name="shorts_editor_stitched_hint">%1$d parça tek bir Short içinde birleşecek</string>
+    <string name="shorts_editor_preview">Önizle</string>
+    <string name="shorts_editor_edit">Düzenle</string>
+    <string name="shorts_editor_saved_toast">Bölüm kaydedildi</string>
+    <string name="shorts_editor_untitled">Bölüm</string>
+    <string name="shorts_error_invalid_time">Süreyi SS veya DD:SS biçiminde girin</string>
+    <string name="shorts_error_end_before_start">Bitiş süresi başlangıçtan büyük olmalı</string>
+    <string name="shorts_empty_title">Henüz Shorts yok</string>
+    <string name="shorts_empty_desc">Herhangi bir videoyu açıp alt bardan bölüm ekleyebilirsiniz.</string>
+    <string name="shorts_fullscreen">Tam ekran</string>
+    <string name="shorts_exit_fullscreen">Tam ekrandan çık</string>
+    <string name="shorts_next">Sonraki</string>
+    <string name="shorts_prev">Önceki</string>
+
+    <!-- Video Oran Ayarları -->
+    <string name="vp_settings_title">Video Oranı</string>
+    <string name="vp_settings_reset">Sıfırla</string>
+    <string name="vp_settings_tab_video">Video</string>
+    <string name="vp_settings_tab_shorts">Shorts</string>
+    <string name="vp_settings_aspect_ratio">Görünüm Oranı</string>
+
+    <!-- İndirme Bildirimleri -->
+    <string name="downloads_notif_completed">İndirme tamamlandı</string>
+    <string name="downloads_notif_failed">İndirme başarısız</string>
+    <string name="downloads_notif_multi">%1$d dosya indiriliyor</string>
+    <string name="downloads_notif_pause">Duraklat</string>
+
+    <!-- Özel Video İndirme Klasörü -->
+    <string name="settings_video_download_folder">Video kayıt klasörü</string>
+    <string name="settings_video_download_folder_unset">Seçilmedi (İndirilenler/xopener)</string>
+    <string name="settings_video_download_folder_reset">Video klasörünü sıfırla</string>
+    <string name="video_download_folder_updated_toast">Video klasörü ayarlandı: %1$s</string>
+    <string name="video_download_folder_reset_toast">Video klasörü varsayılana sıfırlandı</string>
+    <string name="video_download_folder_missing_toast">Seçilen video klasörü bulunamadı veya silinmiş. Ayarlardan yeniden seçin.</string>
+    <string name="video_download_folder_not_selected_toast">Özel video klasörü seçilmediği için İndirilenler/xopener klasörüne kaydediliyor.</string>
 </resources>

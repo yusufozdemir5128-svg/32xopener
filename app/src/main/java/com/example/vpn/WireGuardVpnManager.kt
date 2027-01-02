@@ -1,9 +1,12 @@
 package com.example.vpn
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.provider.OpenableColumns
+import android.service.quicksettings.TileService
 import com.wireguard.android.backend.Backend
 import com.wireguard.android.backend.GoBackend
 import com.wireguard.android.backend.Tunnel
@@ -17,6 +20,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -24,6 +29,7 @@ import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicLong
 
 enum class VpnConnectionState {
     DISCONNECTED,
@@ -52,6 +58,7 @@ data class PendingVpnImport(
 
 data class WireGuardUiState(
     val connectionState: VpnConnectionState = VpnConnectionState.DISCONNECTED,
+    val desiredConnected: Boolean = false,
     val profiles: List<WireGuardProfileInfo> = emptyList(),
     val selectedProfileId: String? = null,
     val connectedProfileId: String? = null,
@@ -61,6 +68,10 @@ data class WireGuardUiState(
 ) {
     val activeProfile: WireGuardProfileInfo?
         get() = profiles.firstOrNull { it.id == selectedProfileId } ?: profiles.firstOrNull()
+    val isActiveOrDesired: Boolean
+        get() = desiredConnected ||
+            connectionState == VpnConnectionState.CONNECTED ||
+            connectionState == VpnConnectionState.CONNECTING
 }
 
 class WireGuardVpnManager(context: Context) {
@@ -70,8 +81,16 @@ class WireGuardVpnManager(context: Context) {
     private val vpnDir = File(appContext.filesDir, "wireguard").apply { mkdirs() }
     private val legacyConfigFile = File(vpnDir, "active.conf")
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val transitionMutex = Mutex()
+    private val transitionGen = AtomicLong(0L)
 
     private val backend: Backend by lazy { GoBackend(appContext) }
+
+    private val _manualToggleEpoch = MutableStateFlow(0L)
+    val manualToggleEpoch: StateFlow<Long> = _manualToggleEpoch.asStateFlow()
+
+    @Volatile
+    private var desiredConnectedFlag: Boolean = false
 
     private val tunnel = object : Tunnel {
         override fun getName(): String {
@@ -85,8 +104,15 @@ class WireGuardVpnManager(context: Context) {
                 Tunnel.State.DOWN -> VpnConnectionState.DISCONNECTED
                 Tunnel.State.TOGGLE -> _uiState.value.connectionState
             }
+            if (mapped == VpnConnectionState.CONNECTED && !desiredConnectedFlag) {
+                // Keep desiredConnected true if system externally kept tunnel UP
+                desiredConnectedFlag = true
+            } else if (mapped == VpnConnectionState.DISCONNECTED && !transitionMutex.isLocked) {
+                desiredConnectedFlag = false
+            }
             _uiState.value = _uiState.value.copy(
                 connectionState = mapped,
+                desiredConnected = desiredConnectedFlag,
                 connectedProfileId = if (mapped == VpnConnectionState.CONNECTED) {
                     _uiState.value.selectedProfileId
                 } else if (mapped == VpnConnectionState.DISCONNECTED) {
@@ -98,6 +124,7 @@ class WireGuardVpnManager(context: Context) {
                 txBytes = if (mapped == VpnConnectionState.DISCONNECTED) 0L else _uiState.value.txBytes,
                 errorMessage = null
             )
+            requestTileRefresh()
         }
     }
 
@@ -109,6 +136,21 @@ class WireGuardVpnManager(context: Context) {
 
     init {
         startStatsPoller()
+    }
+
+    fun markManualToggle() {
+        _manualToggleEpoch.value = _manualToggleEpoch.value + 1L
+    }
+
+    private fun requestTileRefresh() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            runCatching {
+                TileService.requestListeningState(
+                    appContext,
+                    ComponentName(appContext, XopenerVpnTileService::class.java)
+                )
+            }
+        }
     }
 
     private fun loadInitialState(): WireGuardUiState {
@@ -270,44 +312,92 @@ class WireGuardVpnManager(context: Context) {
             onError("Profil yapılandırması okunamadı")
             return
         }
+        val myGen = transitionGen.incrementAndGet()
+        desiredConnectedFlag = true
         _uiState.value = _uiState.value.copy(
             selectedProfileId = targetProfile.id,
             connectionState = VpnConnectionState.CONNECTING,
+            desiredConnected = true,
             errorMessage = null
         )
+        requestTileRefresh()
         scope.launch {
-            try {
-                backend.setState(tunnel, Tunnel.State.UP, cfg)
-                activeRunningConfig = cfg
-                _uiState.value = _uiState.value.copy(
-                    connectionState = VpnConnectionState.CONNECTED,
-                    connectedProfileId = targetProfile.id,
-                    errorMessage = null
-                )
-            } catch (t: Throwable) {
-                val msg = t.message?.take(120) ?: "Bağlanamadı"
-                _uiState.value = _uiState.value.copy(
-                    connectionState = VpnConnectionState.ERROR,
-                    connectedProfileId = null,
-                    errorMessage = msg
-                )
-                withContext(Dispatchers.Main) { onError(msg) }
+            transitionMutex.withLock {
+                // Skip stale connect if a newer connect/disconnect superseded this call
+                if (transitionGen.get() != myGen || !desiredConnectedFlag) return@withLock
+                if (_uiState.value.connectionState == VpnConnectionState.CONNECTED &&
+                    _uiState.value.connectedProfileId == targetProfile.id
+                ) {
+                    return@withLock
+                }
+                try {
+                    backend.setState(tunnel, Tunnel.State.UP, cfg)
+                    activeRunningConfig = cfg
+                    if (transitionGen.get() == myGen && desiredConnectedFlag) {
+                        _uiState.value = _uiState.value.copy(
+                            connectionState = VpnConnectionState.CONNECTED,
+                            desiredConnected = true,
+                            connectedProfileId = targetProfile.id,
+                            errorMessage = null
+                        )
+                    } else {
+                        // A disconnect arrived while UP was completing; tear it down cleanly
+                        runCatching { backend.setState(tunnel, Tunnel.State.DOWN, cfg) }
+                        activeRunningConfig = null
+                        _uiState.value = _uiState.value.copy(
+                            connectionState = VpnConnectionState.DISCONNECTED,
+                            desiredConnected = false,
+                            connectedProfileId = null,
+                            rxBytes = 0L,
+                            txBytes = 0L,
+                            errorMessage = null
+                        )
+                    }
+                    requestTileRefresh()
+                } catch (t: Throwable) {
+                    if (transitionGen.get() == myGen) {
+                        desiredConnectedFlag = false
+                        val msg = t.message?.take(120) ?: "Bağlanamadı"
+                        _uiState.value = _uiState.value.copy(
+                            connectionState = VpnConnectionState.ERROR,
+                            desiredConnected = false,
+                            connectedProfileId = null,
+                            errorMessage = msg
+                        )
+                        requestTileRefresh()
+                        withContext(Dispatchers.Main) { onError(msg) }
+                    }
+                }
             }
         }
     }
 
     fun disconnect() {
-        val cfg = activeRunningConfig
+        val myGen = transitionGen.incrementAndGet()
+        desiredConnectedFlag = false
+        _uiState.value = _uiState.value.copy(
+            desiredConnected = false,
+            errorMessage = null
+        )
+        requestTileRefresh()
         scope.launch {
-            runCatching { backend.setState(tunnel, Tunnel.State.DOWN, cfg) }
-            activeRunningConfig = null
-            _uiState.value = _uiState.value.copy(
-                connectionState = VpnConnectionState.DISCONNECTED,
-                connectedProfileId = null,
-                rxBytes = 0L,
-                txBytes = 0L,
-                errorMessage = null
-            )
+            transitionMutex.withLock {
+                if (transitionGen.get() != myGen || desiredConnectedFlag) return@withLock
+                val cfg = activeRunningConfig
+                runCatching { backend.setState(tunnel, Tunnel.State.DOWN, cfg) }
+                activeRunningConfig = null
+                if (transitionGen.get() == myGen && !desiredConnectedFlag) {
+                    _uiState.value = _uiState.value.copy(
+                        connectionState = VpnConnectionState.DISCONNECTED,
+                        desiredConnected = false,
+                        connectedProfileId = null,
+                        rxBytes = 0L,
+                        txBytes = 0L,
+                        errorMessage = null
+                    )
+                    requestTileRefresh()
+                }
+            }
         }
     }
 
@@ -492,5 +582,14 @@ class WireGuardVpnManager(context: Context) {
         private const val KEY_LEGACY_PROFILE_NAME = "wg_profile_name"
         private const val KEY_PROFILES_JSON = "wg_profiles_json"
         private const val KEY_SELECTED_PROFILE_ID = "wg_selected_profile_id"
+
+        @Volatile
+        private var instance: WireGuardVpnManager? = null
+
+        fun getInstance(context: Context): WireGuardVpnManager {
+            return instance ?: synchronized(this) {
+                instance ?: WireGuardVpnManager(context.applicationContext).also { instance = it }
+            }
+        }
     }
 }

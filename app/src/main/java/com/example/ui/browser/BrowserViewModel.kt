@@ -95,6 +95,7 @@ sealed interface BrowserUiEvent {
     data object RequestVpnConnectPermission : BrowserUiEvent
     data object RequestPickDefaultDownloadFolder : BrowserUiEvent
     data object RequestPickPerDownloadFolder : BrowserUiEvent
+    data object RequestPickVideoDownloadFolder : BrowserUiEvent
     data object RequestPickVideoPlayerFolder : BrowserUiEvent
     data class RequestAndroidPermissions(val permissions: List<String>) : BrowserUiEvent
     data object RequestExportSettingsBackup : BrowserUiEvent
@@ -120,7 +121,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     val htmlManager = XopenerHtmlManager(application)
     val adBlocker = AdBlockerEngine(repository.getTotalBlockedPersisted())
     val downloadManager = XopenerDownloadManager(application)
-    val vpnManager = WireGuardVpnManager(application)
+    val vpnManager = WireGuardVpnManager.getInstance(application)
     private val localHtmlDir = File(application.cacheDir, "opened_html").apply { mkdirs() }
     private val localHtmlFiles = ConcurrentHashMap<String, File>()
 
@@ -221,6 +222,10 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     val askBeforeDownload: StateFlow<Boolean> = repository.askBeforeDownload
     val defaultDownloadTreeUri: StateFlow<String?> = repository.defaultDownloadTreeUri
     val defaultDownloadFolderName: StateFlow<String> = repository.defaultDownloadFolderName
+    val videoDownloadTreeUri: StateFlow<String?> = repository.videoDownloadTreeUri
+    val videoDownloadFolderName: StateFlow<String> = repository.videoDownloadFolderName
+    val videoDisplaySettings: StateFlow<com.example.data.VideoDisplaySettings> = repository.videoDisplaySettings
+    val shortsDisplaySettings: StateFlow<com.example.data.VideoDisplaySettings> = repository.shortsDisplaySettings
     val videoPlayerFolderUri: StateFlow<String?> = repository.videoPlayerFolderUri
     val videoPlayerFolderName: StateFlow<String> = repository.videoPlayerFolderName
 
@@ -250,6 +255,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     private val _videoPlayerLoading = MutableStateFlow(false)
     val videoPlayerLoading: StateFlow<Boolean> = _videoPlayerLoading.asStateFlow()
+
+    private val _videoShortsVersion = MutableStateFlow(0)
+    val videoShortsVersion: StateFlow<Int> = _videoShortsVersion.asStateFlow()
+
+    private val _showShortsPlayer = MutableStateFlow(false)
+    val showShortsPlayer: StateFlow<Boolean> = _showShortsPlayer.asStateFlow()
+
+    private val _showVideoDisplaySettings = MutableStateFlow(false)
+    val showVideoDisplaySettings: StateFlow<Boolean> = _showVideoDisplaySettings.asStateFlow()
 
     private val _pendingWebPermissionPrompt = MutableStateFlow<PendingWebPermissionPrompt?>(null)
     val pendingWebPermissionPrompt: StateFlow<PendingWebPermissionPrompt?> = _pendingWebPermissionPrompt.asStateFlow()
@@ -291,7 +305,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     private var pendingForcePushEmpty = false
 
     private val tabPlayingFrames = HashMap<String, HashSet<String>>()
-    private var lastAutoVpnKey: String? = null
+    private var vpnStateBeforeSiteOverride: Boolean? = null
+    private var vpnPermissionPromptedForHost: String? = null
 
     private var adBlockReloadJob: kotlinx.coroutines.Job? = null
 
@@ -308,6 +323,31 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             repository.adBlockSettings.collect { settings ->
                 adBlocker.settings = settings
+            }
+        }
+        viewModelScope.launch {
+            var first = true
+            vpnManager.manualToggleEpoch.collect {
+                if (first) {
+                    first = false
+                } else {
+                    // Explicit toggle from Android Quick Settings tile clears any pending site baseline
+                    vpnStateBeforeSiteOverride = null
+                    vpnPermissionPromptedForHost = null
+                    lastAutoVpnKey = null
+                }
+            }
+        }
+        viewModelScope.launch {
+            var prevConn = vpnManager.uiState.value.connectionState
+            vpnManager.uiState.collect { st ->
+                val settled = st.connectionState == VpnConnectionState.CONNECTED ||
+                    st.connectionState == VpnConnectionState.DISCONNECTED
+                if (settled && st.connectionState != prevConn) {
+                    // Reconcile if the tunnel finished a transition while the user moved to a tab with a different rule
+                    applyPerSiteVpnForActiveTab()
+                }
+                prevConn = st.connectionState
             }
         }
     }
@@ -1141,8 +1181,11 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun setSiteVpnMode(host: String, mode: SiteVpnMode) {
         repository.setSiteVpnMode(host, mode)
         lastAutoVpnKey = null
+        vpnPermissionPromptedForHost = null
         applyPerSiteVpnForActiveTab()
     }
+
+    private var lastAutoVpnKey: String? = null
 
     private fun applyPerSiteVpnForActiveTab() {
         if (repository.hideAllMode.value) return
@@ -1155,28 +1198,73 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             }.getOrNull()
         }
         val mode = if (host != null) repository.getSiteVpnMode(host) else SiteVpnMode.AUTO
+        val vpnUi = vpnManager.uiState.value
+        val isActualOrConnecting = vpnUi.connectionState == VpnConnectionState.CONNECTED ||
+            vpnUi.connectionState == VpnConnectionState.CONNECTING
+        val isDesiredOn = vpnUi.desiredConnected
+
         if (mode == SiteVpnMode.AUTO) {
             lastAutoVpnKey = null
+            vpnPermissionPromptedForHost = null
+            val restoreState = vpnStateBeforeSiteOverride
+            if (restoreState != null) {
+                // Only clear the baseline once we actually dispatch or confirm the desired state
+                if (restoreState) {
+                    if (vpnUi.activeProfile == null) {
+                        vpnStateBeforeSiteOverride = null
+                        return
+                    }
+                    if (!isDesiredOn || vpnUi.connectionState == VpnConnectionState.DISCONNECTED) {
+                        val needsPerm = vpnManager.prepareVpnIntent() != null
+                        if (!needsPerm) {
+                            vpnStateBeforeSiteOverride = null
+                            setVpnEnabledInternal(true)
+                        } else if (vpnPermissionPromptedForHost != "__auto__") {
+                            vpnPermissionPromptedForHost = "__auto__"
+                            setVpnEnabledInternal(true)
+                        }
+                    } else {
+                        vpnStateBeforeSiteOverride = null
+                    }
+                } else {
+                    vpnStateBeforeSiteOverride = null
+                    if (isDesiredOn || isActualOrConnecting) {
+                        setVpnEnabledInternal(false)
+                    }
+                }
+            }
             return
         }
-        val key = "$host:${mode.name}"
-        if (lastAutoVpnKey == key) return
-        lastAutoVpnKey = key
-        val connState = vpnManager.uiState.value.connectionState
+
+        // Snapshot the user's pre-override VPN state ONCE so switching directly between override sites
+        // (OFF -> ON or ON -> OFF) still restores the original baseline when returning to AUTO.
+        if (vpnStateBeforeSiteOverride == null) {
+            vpnStateBeforeSiteOverride = isDesiredOn || isActualOrConnecting
+        }
+
         when (mode) {
             SiteVpnMode.ON -> {
-                if (connState != VpnConnectionState.CONNECTED &&
-                    connState != VpnConnectionState.CONNECTING &&
-                    vpnManager.uiState.value.activeProfile != null
-                ) {
-                    toggleVpn(true)
+                if (vpnUi.activeProfile == null) return
+                val targetKey = "$host:ON"
+                if (!isDesiredOn || vpnUi.connectionState == VpnConnectionState.DISCONNECTED) {
+                    val needsPerm = vpnManager.prepareVpnIntent() != null
+                    if (!needsPerm || vpnPermissionPromptedForHost != targetKey) {
+                        if (needsPerm) vpnPermissionPromptedForHost = targetKey
+                        lastAutoVpnKey = targetKey
+                        setVpnEnabledInternal(true)
+                    }
+                } else {
+                    lastAutoVpnKey = targetKey
                 }
             }
             SiteVpnMode.OFF -> {
-                if (connState == VpnConnectionState.CONNECTED ||
-                    connState == VpnConnectionState.CONNECTING
-                ) {
-                    toggleVpn(false)
+                val targetKey = "$host:OFF"
+                vpnPermissionPromptedForHost = null
+                if (isDesiredOn || isActualOrConnecting) {
+                    lastAutoVpnKey = targetKey
+                    setVpnEnabledInternal(false)
+                } else {
+                    lastAutoVpnKey = targetKey
                 }
             }
             SiteVpnMode.AUTO -> Unit
@@ -1538,6 +1626,29 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
+    fun requestPickVideoDownloadFolder() {
+        _events.tryEmit(BrowserUiEvent.RequestPickVideoDownloadFolder)
+    }
+
+    fun onVideoDownloadFolderPicked(treeUri: Uri) {
+        val name = extractTreeFolderName(treeUri)
+        repository.setVideoDownloadFolder(treeUri, name)
+        _events.tryEmit(
+            BrowserUiEvent.ShowMessage(
+                getApplication<Application>().getString(R.string.video_download_folder_updated_toast, name)
+            )
+        )
+    }
+
+    fun resetVideoDownloadFolder() {
+        repository.setVideoDownloadFolder(null, "")
+        _events.tryEmit(
+            BrowserUiEvent.ShowMessage(
+                getApplication<Application>().getString(R.string.video_download_folder_reset_toast)
+            )
+        )
+    }
+
     fun onPerDownloadFolderPicked(treeUri: Uri) {
         val name = extractTreeFolderName(treeUri)
         _pendingDownload.update { current ->
@@ -1603,6 +1714,12 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
             _events.tryEmit(BrowserUiEvent.ShowMessage(getApplication<Application>().getString(R.string.downloads_drm_blocked)))
             return
         }
+        val chosenVideoTree = repository.videoDownloadTreeUri.value ?: repository.defaultDownloadTreeUri.value
+        val chosenVideoLabel = when {
+            repository.videoDownloadTreeUri.value != null -> repository.videoDownloadFolderName.value
+            repository.defaultDownloadTreeUri.value != null -> repository.defaultDownloadFolderName.value
+            else -> getApplication<Application>().getString(R.string.download_folder_default)
+        }
         if (repository.askBeforeDownload.value) {
             val baseName = (pageTitle?.trim()?.takeIf { it.isNotBlank() && it.length <= 80 }
                 ?: media.title.ifBlank { "video" })
@@ -1610,12 +1727,6 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 .removeSuffix(media.type.defaultExt)
                 .ifBlank { "video" }
             val suggested = if (media.type == MediaStreamType.MP4) "$baseName.mp4" else baseName
-            val defTree = if (media.type == MediaStreamType.MP4) repository.defaultDownloadTreeUri.value else null
-            val defLabel = if (defTree != null) {
-                repository.defaultDownloadFolderName.value
-            } else {
-                getApplication<Application>().getString(R.string.download_folder_default)
-            }
             _pendingDownload.value = PendingDownloadRequest(
                 url = media.url,
                 suggestedFileName = suggested,
@@ -1623,15 +1734,15 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 userAgent = userAgent,
                 referer = media.pageUrl.takeIf { it.isNotBlank() },
                 streamMedia = media,
-                targetTreeUri = defTree,
-                targetFolderLabel = defLabel
+                targetTreeUri = chosenVideoTree,
+                targetFolderLabel = chosenVideoLabel
             )
         } else {
             startMediaStreamDownload(
                 media = media,
                 pageTitle = pageTitle,
                 userAgent = userAgent,
-                targetTreeUri = if (media.type == MediaStreamType.MP4) repository.defaultDownloadTreeUri.value else null
+                targetTreeUri = chosenVideoTree
             )
         }
     }
@@ -1974,13 +2085,27 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
         customFileName: String? = null,
         targetTreeUri: String? = null
     ) {
+        val app = getApplication<Application>()
+        val resolvedTree = targetTreeUri ?: repository.videoDownloadTreeUri.value ?: repository.defaultDownloadTreeUri.value
+        if (resolvedTree != null) {
+            if (!downloadManager.verifySafFolderWritable(resolvedTree)) {
+                _events.tryEmit(
+                    BrowserUiEvent.ShowMessage(app.getString(R.string.video_download_folder_missing_toast))
+                )
+                return
+            }
+        } else {
+            _events.tryEmit(
+                BrowserUiEvent.ShowMessage(app.getString(R.string.video_download_folder_not_selected_toast))
+            )
+        }
         _events.tryEmit(BrowserUiEvent.RequestNotificationPermission)
         downloadManager.enqueueMediaStream(
             media = media,
             pageTitle = pageTitle,
             userAgent = userAgent,
             customFileName = customFileName,
-            targetTreeUri = targetTreeUri
+            targetTreeUri = resolvedTree
         ) { result ->
             result.onSuccess { rec ->
                 _events.tryEmit(BrowserUiEvent.ShowDownloadStarted(rec.title))
@@ -2083,6 +2208,44 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     fun removeVideoTimestamp(videoKey: String, positionMs: Long): List<Long> =
         repository.removeVideoTimestamp(videoKey, positionMs)
 
+    fun getVideoShorts(videoKey: String): List<com.example.data.VideoShortSegment> =
+        repository.getVideoShorts(videoKey)
+
+    fun getAllVideoShorts(): List<com.example.data.VideoShortSegment> =
+        repository.getAllVideoShorts()
+
+    fun upsertVideoShort(segment: com.example.data.VideoShortSegment): List<com.example.data.VideoShortSegment> {
+        val updated = repository.upsertVideoShort(segment)
+        _videoShortsVersion.update { it + 1 }
+        return updated
+    }
+
+    fun removeVideoShort(videoKey: String, segmentId: String): List<com.example.data.VideoShortSegment> {
+        val updated = repository.removeVideoShort(videoKey, segmentId)
+        _videoShortsVersion.update { it + 1 }
+        return updated
+    }
+
+    fun openShortsPlayer() {
+        _showShortsPlayer.value = true
+    }
+
+    fun closeShortsPlayer() {
+        _showShortsPlayer.value = false
+    }
+
+    fun setShowVideoDisplaySettings(show: Boolean) {
+        _showVideoDisplaySettings.value = show
+    }
+
+    fun updateVideoDisplaySettings(settings: com.example.data.VideoDisplaySettings) {
+        repository.setVideoDisplaySettings(settings)
+    }
+
+    fun updateShortsDisplaySettings(settings: com.example.data.VideoDisplaySettings) {
+        repository.setShortsDisplaySettings(settings)
+    }
+
     private fun extractTreeFolderName(treeUri: Uri): String {
         val raw = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull().orEmpty()
         val afterColon = raw.substringAfter(':', raw)
@@ -2161,7 +2324,8 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 lowerName.endsWith(".mp4") || lowerName.endsWith(".mkv") ||
                 lowerName.endsWith(".webm") || lowerName.endsWith(".mov") ||
                 lowerName.endsWith(".avi") || lowerName.endsWith(".3gp") ||
-                lowerName.endsWith(".m4v") || lowerName.endsWith(".mp3") ||
+                lowerName.endsWith(".m4v") || lowerName.endsWith(".ts") ||
+                lowerName.endsWith(".mp3") ||
                 lowerName.endsWith(".wav") || lowerName.endsWith(".m4a") ||
                 lowerName.endsWith(".aac") || lowerName.endsWith(".ogg") ||
                 lowerName.endsWith(".flac") || lowerName.endsWith(".opus") -> {
@@ -2257,6 +2421,14 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
 
     // ---------- WIREGUARD VPN ----------
     fun toggleVpn(enable: Boolean) {
+        // Explicit user action clears any pending per-site restore baseline
+        vpnStateBeforeSiteOverride = null
+        vpnPermissionPromptedForHost = null
+        lastAutoVpnKey = null
+        setVpnEnabledInternal(enable)
+    }
+
+    private fun setVpnEnabledInternal(enable: Boolean) {
         if (enable) {
             val prepareIntent = vpnManager.prepareVpnIntent()
             if (prepareIntent != null) {
@@ -2270,6 +2442,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun connectVpnConfirmed() {
+        vpnPermissionPromptedForHost = null
         vpnManager.connect { err ->
             _events.tryEmit(BrowserUiEvent.ShowMessage(err))
         }
@@ -2682,6 +2855,7 @@ class BrowserViewModel(application: Application) : AndroidViewModel(application)
                 refreshAdBlockStats()
                 applyPerSiteVpnForActiveTab()
                 _sitePermissionVersion.update { it + 1 }
+                _videoShortsVersion.update { it + 1 }
                 pushCurrentDataToXopener(forcePushEmpty = true)
                 _events.tryEmit(
                     BrowserUiEvent.ShowMessage(

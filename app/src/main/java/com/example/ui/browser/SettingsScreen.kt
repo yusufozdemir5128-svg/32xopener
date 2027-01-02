@@ -121,6 +121,8 @@ fun SettingsScreen(
     askBeforeDownload: Boolean = true,
     defaultDownloadFolderName: String = "İndirilenler",
     hasCustomDownloadFolder: Boolean = false,
+    videoDownloadFolderName: String = "",
+    hasCustomVideoDownloadFolder: Boolean = false,
     adBlockSettings: AdBlockSettings,
     builtInDomainCount: Int,
     providers: List<AdBlockProvider>,
@@ -141,6 +143,8 @@ fun SettingsScreen(
     onToggleAskBeforeDownload: (Boolean) -> Unit = {},
     onPickDefaultDownloadFolder: () -> Unit = {},
     onResetDefaultDownloadFolder: () -> Unit = {},
+    onPickVideoDownloadFolder: () -> Unit = {},
+    onResetVideoDownloadFolder: () -> Unit = {},
     onToggleAdBlock: (Boolean) -> Unit,
     onToggleCosmetic: (Boolean) -> Unit,
     onTogglePopup: (Boolean) -> Unit,
@@ -564,6 +568,27 @@ fun SettingsScreen(
                         title = stringResource(R.string.settings_default_download_folder_reset),
                         testTag = "settings_reset_download_folder_row",
                         onClick = onResetDefaultDownloadFolder
+                    )
+                }
+                ThinDivider()
+                SettingsActionRow(
+                    icon = Icons.Rounded.FolderOpen,
+                    title = stringResource(R.string.settings_video_download_folder),
+                    subtitle = if (hasCustomVideoDownloadFolder && videoDownloadFolderName.isNotBlank()) {
+                        videoDownloadFolderName
+                    } else {
+                        stringResource(R.string.settings_video_download_folder_unset)
+                    },
+                    testTag = "settings_video_download_folder_row",
+                    onClick = onPickVideoDownloadFolder
+                )
+                if (hasCustomVideoDownloadFolder) {
+                    ThinDivider()
+                    SettingsActionRow(
+                        icon = Icons.Rounded.Restore,
+                        title = stringResource(R.string.settings_video_download_folder_reset),
+                        testTag = "settings_reset_video_download_folder_row",
+                        onClick = onResetVideoDownloadFolder
                     )
                 }
                 ThinDivider()

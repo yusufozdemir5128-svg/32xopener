@@ -88,6 +88,14 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
             return false
         }
 
+        // Keep TikTok's own web app/live/CDN/telemetry bootstrap intact when visiting TikTok
+        // so it does not falsely show "No internet connection".
+        if (normalizedPageHost != null && isTikTokSite(normalizedPageHost) && isTikTokEcosystemHost(host)) {
+            if (!host.startsWith("ads.") && host != "ads.tiktok.com") {
+                return false
+            }
+        }
+
         val ctx = AdBlockRuleEngine.buildRequestContext(
             requestUri = requestUri,
             rawHostLower = host,
@@ -247,6 +255,18 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
     }
 
     fun getBuiltInDomainCount(): Int = BLOCKED_DOMAINS.size
+
+    private fun isTikTokSite(normalizedPageHost: String): Boolean {
+        return normalizedPageHost == "tiktok.com" ||
+            normalizedPageHost.endsWith(".tiktok.com") ||
+            normalizedPageHost == "tiktokv.com" ||
+            normalizedPageHost.endsWith(".tiktokv.com")
+    }
+
+    private fun isTikTokEcosystemHost(rawHostLower: String): Boolean {
+        val h = rawHostLower.removePrefix("www.")
+        return TIKTOK_ECOSYSTEM_DOMAINS.any { h == it || h.endsWith(".$it") }
+    }
 
     private fun isBlockedPath(lowerPath: String): Boolean {
         if (lowerPath.isEmpty()) return false
@@ -411,11 +431,19 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
                   var tgtHost = (target.hostname || '').replace(/^www\./, '').toLowerCase();
                   if (isOAuth(tgtHost) || dlRe.test(raw)) return true;
                   if (openedForGestureAt === lastTrustedAt) return false;
-                  if (tgtHost === curHost || tgtHost.endsWith('.' + curHost)) {
-                    openedForGestureAt = lastTrustedAt;
-                    return true;
+                  var knownAds = [
+                    'doubleclick.net','googlesyndication.com','googleadservices.com','popads.net',
+                    'popcash.net','propellerads.com','exoclick.com','exosrv.com','juicyads.com',
+                    'trafficjunky.net','adsterra.com','clickadu.com','hilltopads.net','monetag.com',
+                    'admaven.com','realsrv.com','tsyndicate.com','exdynsrv.com','onclkds.com','onclickads.net'
+                  ];
+                  for (var j = 0; j < knownAds.length; j++) {
+                    var ad = knownAds[j];
+                    if (tgtHost === ad || tgtHost.endsWith('.' + ad)) return false;
                   }
-                  return false;
+                  // Allow a single legitimate new tab opened directly from a real user tap (e.g. live stream cards)
+                  openedForGestureAt = lastTrustedAt;
+                  return true;
                 } catch(e){
                   return false;
                 }
@@ -2332,6 +2360,13 @@ class AdBlockerEngine(initialTotalBlocked: Long = 0L) {
         fun parseFilterList(rawText: String, maxDomains: Int = 150_000): Set<String> {
             return AdBlockRuleEngine.parseFilterList(rawText, maxDomains)
         }
+
+        private val TIKTOK_ECOSYSTEM_DOMAINS = arrayOf(
+            "tiktok.com", "tiktokv.com", "tiktokv.eu", "tiktokcdn.com",
+            "tiktokcdn-eu.com", "tiktokcdn-us.com", "ttwstatic.com",
+            "ibytedtos.com", "ibyteimg.com", "byteoversea.com",
+            "bytefcdn.com", "bytegecko.com", "muscdn.com", "sgsnssdk.com"
+        )
 
         private val BLOCKED_PATH_TOKENS = arrayOf(
             "/pagead/",

@@ -110,6 +110,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -143,6 +144,9 @@ import androidx.compose.ui.zIndex
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.BrowserTab
@@ -168,6 +172,7 @@ fun BrowserScreen(
     onRequestNotificationPermission: () -> Unit = {},
     onPickDefaultDownloadFolder: () -> Unit = {},
     onPickPerDownloadFolder: () -> Unit = {},
+    onPickVideoDownloadFolder: () -> Unit = {},
     onPickVideoPlayerFolder: () -> Unit = {},
     onRequestAndroidPermissions: (List<String>) -> Unit = {},
     onExportSettingsBackup: () -> Unit = {},
@@ -230,6 +235,11 @@ fun BrowserScreen(
     val askBeforeDownload by viewModel.askBeforeDownload.collectAsStateWithLifecycle()
     val defaultDownloadTreeUri by viewModel.defaultDownloadTreeUri.collectAsStateWithLifecycle()
     val defaultDownloadFolderName by viewModel.defaultDownloadFolderName.collectAsStateWithLifecycle()
+    val videoDownloadTreeUri by viewModel.videoDownloadTreeUri.collectAsStateWithLifecycle()
+    val videoDownloadFolderName by viewModel.videoDownloadFolderName.collectAsStateWithLifecycle()
+    val videoDisplaySettings by viewModel.videoDisplaySettings.collectAsStateWithLifecycle()
+    val shortsDisplaySettings by viewModel.shortsDisplaySettings.collectAsStateWithLifecycle()
+    val showVideoDisplaySettings by viewModel.showVideoDisplaySettings.collectAsStateWithLifecycle()
     val pendingDownload by viewModel.pendingDownload.collectAsStateWithLifecycle()
     val pendingVpnImport by viewModel.pendingVpnImport.collectAsStateWithLifecycle()
     val videoPlayerActive by viewModel.videoPlayerActive.collectAsStateWithLifecycle()
@@ -238,6 +248,11 @@ fun BrowserScreen(
     val videoPlayerItems by viewModel.videoPlayerItems.collectAsStateWithLifecycle()
     val videoPlayerWatchedKeys by viewModel.videoPlayerWatchedKeys.collectAsStateWithLifecycle()
     val videoPlayerLoading by viewModel.videoPlayerLoading.collectAsStateWithLifecycle()
+    val videoShortsVersion by viewModel.videoShortsVersion.collectAsStateWithLifecycle()
+    val showShortsPlayer by viewModel.showShortsPlayer.collectAsStateWithLifecycle()
+    val allVideoShorts = remember(videoShortsVersion, videoPlayerItems) {
+        viewModel.getAllVideoShorts()
+    }
     val pendingWebPermissionPrompt by viewModel.pendingWebPermissionPrompt.collectAsStateWithLifecycle()
     val sitePermissionVersion by viewModel.sitePermissionVersion.collectAsStateWithLifecycle()
     val popupWebView by viewModel.popupWebView.collectAsStateWithLifecycle()
@@ -389,6 +404,40 @@ fun BrowserScreen(
         }
     }
 
+    // Pause all WebView HTML5 video/audio playback whenever the app goes into the background
+    val appLifecycleOwner = LocalLifecycleOwner.current
+    val latestActiveTabId by rememberUpdatedState(activeTab.id)
+    val latestVideoPlayerActive by rememberUpdatedState(videoPlayerActive)
+    DisposableEffect(appLifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    webViews.values.forEach { wv ->
+                        runCatching {
+                            wv.evaluateJavascript(
+                                "(function(){try{document.querySelectorAll('video,audio').forEach(function(m){try{m.pause();}catch(e){}});}catch(e){}})();",
+                                null
+                            )
+                            wv.onPause()
+                        }
+                    }
+                }
+                Lifecycle.Event.ON_START -> {
+                    if (!latestVideoPlayerActive) {
+                        webViews[latestActiveTabId]?.let { wv ->
+                            runCatching { wv.onResume() }
+                        }
+                    }
+                }
+                else -> {}
+            }
+        }
+        appLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            appLifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
     // Handle one-shot ViewModel events
     LaunchedEffect(Unit) {
         viewModel.events.collect { event ->
@@ -467,6 +516,7 @@ fun BrowserScreen(
                 is BrowserUiEvent.RequestVpnConnectPermission -> onRequestVpnPermission()
                 is BrowserUiEvent.RequestPickDefaultDownloadFolder -> onPickDefaultDownloadFolder()
                 is BrowserUiEvent.RequestPickPerDownloadFolder -> onPickPerDownloadFolder()
+                is BrowserUiEvent.RequestPickVideoDownloadFolder -> onPickVideoDownloadFolder()
                 is BrowserUiEvent.RequestPickVideoPlayerFolder -> onPickVideoPlayerFolder()
                 is BrowserUiEvent.RequestAndroidPermissions -> onRequestAndroidPermissions(event.permissions)
                 is BrowserUiEvent.RequestExportSettingsBackup -> onExportSettingsBackup()
@@ -904,6 +954,9 @@ fun BrowserScreen(
                     onOpenVideo = { item -> viewModel.openGalleryVideo(item) },
                     onRandomUnwatched = { viewModel.openRandomUnwatchedVideo() },
                     onResetWatched = { viewModel.resetVideoPlayerWatchedDots() },
+                    shortsCount = allVideoShorts.size,
+                    onOpenShorts = { viewModel.openShortsPlayer() },
+                    onOpenDisplaySettings = { viewModel.setShowVideoDisplaySettings(true) },
                     modifier = Modifier
                         .fillMaxSize()
                         .zIndex(50f)
@@ -1272,6 +1325,8 @@ fun BrowserScreen(
                 stringResource(R.string.download_folder_default)
             },
             hasCustomDownloadFolder = defaultDownloadTreeUri != null,
+            videoDownloadFolderName = videoDownloadFolderName,
+            hasCustomVideoDownloadFolder = videoDownloadTreeUri != null,
             adBlockSettings = adBlockSettings,
             builtInDomainCount = viewModel.adBlocker.getBuiltInDomainCount(),
             providers = adBlockProviders,
@@ -1292,6 +1347,8 @@ fun BrowserScreen(
             onToggleAskBeforeDownload = { viewModel.setAskBeforeDownload(it) },
             onPickDefaultDownloadFolder = { viewModel.requestPickDefaultDownloadFolder() },
             onResetDefaultDownloadFolder = { viewModel.resetDefaultDownloadFolder() },
+            onPickVideoDownloadFolder = { viewModel.requestPickVideoDownloadFolder() },
+            onResetVideoDownloadFolder = { viewModel.resetVideoDownloadFolder() },
             onToggleAdBlock = { viewModel.setAdBlockEnabled(it) },
             onToggleCosmetic = { viewModel.setCosmeticFilterEnabled(it) },
             onTogglePopup = { viewModel.setPopupBlockEnabled(it) },
@@ -1367,7 +1424,31 @@ fun BrowserScreen(
             },
             loadTimestamps = { key -> viewModel.getVideoTimestamps(key) },
             onSaveTimestamp = { key, posMs -> viewModel.addVideoTimestamp(key, posMs) },
-            onDeleteTimestamp = { key, posMs -> viewModel.removeVideoTimestamp(key, posMs) }
+            onDeleteTimestamp = { key, posMs -> viewModel.removeVideoTimestamp(key, posMs) },
+            loadShorts = { key -> viewModel.getVideoShorts(key) },
+            onSaveShort = { seg -> viewModel.upsertVideoShort(seg) },
+            onDeleteShort = { key, segId -> viewModel.removeVideoShort(key, segId) },
+            videoDisplaySettings = videoDisplaySettings
+        )
+    }
+
+    if (showShortsPlayer) {
+        ShortsPlayerOverlay(
+            videos = videoPlayerItems,
+            allSegments = allVideoShorts,
+            displaySettings = shortsDisplaySettings,
+            onClose = { viewModel.closeShortsPlayer() }
+        )
+    }
+
+    if (showVideoDisplaySettings) {
+        VideoDisplaySettingsDialog(
+            videoSettings = videoDisplaySettings,
+            shortsSettings = shortsDisplaySettings,
+            initialTab = if (showShortsPlayer) 1 else 0,
+            onUpdateVideoSettings = { viewModel.updateVideoDisplaySettings(it) },
+            onUpdateShortsSettings = { viewModel.updateShortsDisplaySettings(it) },
+            onDismiss = { viewModel.setShowVideoDisplaySettings(false) }
         )
     }
 

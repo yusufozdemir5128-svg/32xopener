@@ -153,6 +153,20 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            val pickVideoDownloadFolderLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.OpenDocumentTree()
+            ) { uri ->
+                if (uri != null) {
+                    runCatching {
+                        contentResolver.takePersistableUriPermission(
+                            uri,
+                            Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                        )
+                    }
+                    viewModel.onVideoDownloadFolderPicked(uri)
+                }
+            }
+
             val pickVideoPlayerFolderLauncher = rememberLauncherForActivityResult(
                 ActivityResultContracts.OpenDocumentTree()
             ) { uri ->
@@ -226,6 +240,7 @@ class MainActivity : ComponentActivity() {
                     },
                     onPickDefaultDownloadFolder = { pickDefaultFolderLauncher.launch(null) },
                     onPickPerDownloadFolder = { pickPerDownloadFolderLauncher.launch(null) },
+                    onPickVideoDownloadFolder = { pickVideoDownloadFolderLauncher.launch(null) },
                     onPickVideoPlayerFolder = { pickVideoPlayerFolderLauncher.launch(null) },
                     onRequestAndroidPermissions = { perms ->
                         if (perms.isNotEmpty()) {
@@ -252,6 +267,14 @@ class MainActivity : ComponentActivity() {
 
     private fun handleIncomingIntent(incoming: Intent?) {
         if (incoming == null) return
+        if (incoming.getBooleanExtra(com.example.vpn.XopenerVpnTileService.EXTRA_OPEN_VPN_SHEET, false)) {
+            viewModel.setShowVpnSheet(true)
+            return
+        }
+        if (incoming.getBooleanExtra(com.example.vpn.XopenerVpnTileService.EXTRA_REQUEST_VPN_CONNECT, false)) {
+            viewModel.toggleVpn(true)
+            return
+        }
         when (incoming.action) {
             Intent.ACTION_VIEW -> {
                 val uri: Uri = incoming.data ?: return

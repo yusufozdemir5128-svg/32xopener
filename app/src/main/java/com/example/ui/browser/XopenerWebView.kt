@@ -300,7 +300,7 @@ fun createConfiguredWebView(
     settings.displayZoomControls = false
     settings.javaScriptCanOpenWindowsAutomatically = true
     settings.setSupportMultipleWindows(true)
-    settings.mediaPlaybackRequiresUserGesture = true
+    settings.mediaPlaybackRequiresUserGesture = false
     settings.setNeedInitialFocus(false)
     settings.allowFileAccess = false
     settings.allowContentAccess = false
@@ -809,14 +809,18 @@ fun createConfiguredWebView(
                     }
                     val destLooksLikeDl = viewModel.adBlocker.looksLikeDownloadUrl(dest)
                     val isCrossSiteAutoPopup = !isRealAnchorTap &&
+                        !isUserGesture &&
                         pageHost != null &&
                         destHost != null &&
                         destHost != pageHost &&
                         !destHost.endsWith(".$pageHost") &&
                         !pageHost.endsWith(".$destHost")
                     if (!destLooksLikeDl &&
-                        (viewModel.adBlocker.shouldBlockPopup(dest, pageHost, isFromJsWindowOpen = !isRealAnchorTap) ||
-                            (blockAutoNewTabs && isCrossSiteAutoPopup))
+                        (viewModel.adBlocker.shouldBlockPopup(
+                            targetUrl = dest,
+                            pageHost = pageHost,
+                            isFromJsWindowOpen = !isRealAnchorTap && !isUserGesture
+                        ) || (blockAutoNewTabs && isCrossSiteAutoPopup))
                     ) {
                         viewModel.onPopupBlocked(tab.id, dest)
                         releaseTemp()

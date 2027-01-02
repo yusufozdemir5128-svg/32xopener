@@ -50,9 +50,11 @@ data class DownloadRecord(
     val totalBytes: Long = -1L,
     val progressPercent: Int = 0,
     val localUri: String? = null,
+    val secondaryMediaUri: String? = null,
     val systemDownloadId: Long = -1L,
     val media3RequestId: String? = null,
     val referer: String? = null,
+    val targetTreeUri: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
     val errorMessage: String? = null
 )

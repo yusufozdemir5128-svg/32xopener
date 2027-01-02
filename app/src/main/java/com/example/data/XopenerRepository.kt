@@ -83,6 +83,18 @@ class XopenerRepository(context: Context) {
     private val _defaultDownloadFolderName = MutableStateFlow(prefs.getString(KEY_DEFAULT_DOWNLOAD_FOLDER_NAME, null)?.takeIf { it.isNotBlank() } ?: "İndirilenler")
     val defaultDownloadFolderName: StateFlow<String> = _defaultDownloadFolderName.asStateFlow()
 
+    private val _videoDownloadTreeUri = MutableStateFlow(prefs.getString(KEY_VIDEO_DOWNLOAD_TREE_URI, null)?.takeIf { it.isNotBlank() })
+    val videoDownloadTreeUri: StateFlow<String?> = _videoDownloadTreeUri.asStateFlow()
+
+    private val _videoDownloadFolderName = MutableStateFlow(prefs.getString(KEY_VIDEO_DOWNLOAD_FOLDER_NAME, null)?.takeIf { it.isNotBlank() } ?: "")
+    val videoDownloadFolderName: StateFlow<String> = _videoDownloadFolderName.asStateFlow()
+
+    private val _videoDisplaySettings = MutableStateFlow(loadDisplaySettings(KEY_VIDEO_DISPLAY_SETTINGS, VideoAspectMode.ORIGINAL))
+    val videoDisplaySettings: StateFlow<VideoDisplaySettings> = _videoDisplaySettings.asStateFlow()
+
+    private val _shortsDisplaySettings = MutableStateFlow(loadDisplaySettings(KEY_SHORTS_DISPLAY_SETTINGS, VideoAspectMode.RATIO_9_16))
+    val shortsDisplaySettings: StateFlow<VideoDisplaySettings> = _shortsDisplaySettings.asStateFlow()
+
     private val _videoPlayerFolderUri = MutableStateFlow(prefs.getString(KEY_VIDEO_PLAYER_FOLDER_URI, null)?.takeIf { it.isNotBlank() })
     val videoPlayerFolderUri: StateFlow<String?> = _videoPlayerFolderUri.asStateFlow()
 
@@ -268,6 +280,36 @@ class XopenerRepository(context: Context) {
         _defaultDownloadFolderName.value = displayName.ifBlank { "İndirilenler" }
     }
 
+    fun setVideoDownloadFolder(treeUri: Uri?, displayName: String) {
+        prefs.edit().apply {
+            if (treeUri == null) {
+                remove(KEY_VIDEO_DOWNLOAD_TREE_URI)
+                remove(KEY_VIDEO_DOWNLOAD_FOLDER_NAME)
+            } else {
+                putString(KEY_VIDEO_DOWNLOAD_TREE_URI, treeUri.toString())
+                putString(KEY_VIDEO_DOWNLOAD_FOLDER_NAME, displayName)
+            }
+        }.apply()
+        _videoDownloadTreeUri.value = treeUri?.toString()
+        _videoDownloadFolderName.value = displayName
+    }
+
+    private fun loadDisplaySettings(key: String, defaultAspect: VideoAspectMode): VideoDisplaySettings {
+        val raw = prefs.getString(key, null) ?: return VideoDisplaySettings(aspectMode = defaultAspect)
+        val obj = runCatching { JSONObject(raw) }.getOrNull()
+        return VideoDisplaySettings.fromJson(obj, defaultAspect)
+    }
+
+    fun setVideoDisplaySettings(settings: VideoDisplaySettings) {
+        prefs.edit().putString(KEY_VIDEO_DISPLAY_SETTINGS, settings.toJson().toString()).apply()
+        _videoDisplaySettings.value = settings
+    }
+
+    fun setShortsDisplaySettings(settings: VideoDisplaySettings) {
+        prefs.edit().putString(KEY_SHORTS_DISPLAY_SETTINGS, settings.toJson().toString()).apply()
+        _shortsDisplaySettings.value = settings
+    }
+
     fun setVideoPlayerFolder(treeUri: Uri?, displayName: String) {
         prefs.edit().apply {
             if (treeUri == null) {
@@ -347,6 +389,74 @@ class XopenerRepository(context: Context) {
             root.put(cleanKey, JSONArray().apply { updated.forEach { put(it) } })
         }
         prefs.edit().putString(KEY_VIDEO_TIMESTAMPS_JSON, root.toString()).apply()
+        return updated
+    }
+
+    // ---------- VIDEO SHORTS SEGMENTS ----------
+    private fun readVideoShortsMap(): JSONObject {
+        val raw = prefs.getString(KEY_VIDEO_SHORTS_JSON, null)
+        if (raw.isNullOrBlank()) return JSONObject()
+        return runCatching { JSONObject(raw) }.getOrDefault(JSONObject())
+    }
+
+    fun getVideoShorts(videoKey: String): List<VideoShortSegment> {
+        val cleanKey = videoKey.trim()
+        if (cleanKey.isEmpty()) return emptyList()
+        val arr = readVideoShortsMap().optJSONArray(cleanKey) ?: return emptyList()
+        val result = ArrayList<VideoShortSegment>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            VideoShortSegment.fromJson(obj, cleanKey)?.let { result.add(it) }
+        }
+        return result.sortedBy { it.createdAt }
+    }
+
+    fun getAllVideoShorts(): List<VideoShortSegment> {
+        val root = readVideoShortsMap()
+        val all = ArrayList<VideoShortSegment>()
+        val keys = root.keys()
+        while (keys.hasNext()) {
+            val videoKey = keys.next().trim()
+            if (videoKey.isEmpty()) continue
+            val arr = root.optJSONArray(videoKey) ?: continue
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                VideoShortSegment.fromJson(obj, videoKey)?.let { all.add(it) }
+            }
+        }
+        return all
+    }
+
+    fun upsertVideoShort(segment: VideoShortSegment): List<VideoShortSegment> {
+        val cleanKey = segment.videoKey.trim()
+        val valid = segment.validParts
+        if (cleanKey.isEmpty() || valid.isEmpty()) return getVideoShorts(cleanKey)
+        val cleanSeg = segment.copy(videoKey = cleanKey, parts = valid)
+        val root = readVideoShortsMap()
+        val existing = getVideoShorts(cleanKey).toMutableList()
+        val idx = existing.indexOfFirst { it.id == cleanSeg.id }
+        if (idx >= 0) {
+            existing[idx] = cleanSeg
+        } else {
+            existing.add(cleanSeg)
+        }
+        val arr = JSONArray().apply { existing.forEach { put(it.toJson()) } }
+        root.put(cleanKey, arr)
+        prefs.edit().putString(KEY_VIDEO_SHORTS_JSON, root.toString()).apply()
+        return existing
+    }
+
+    fun removeVideoShort(videoKey: String, segmentId: String): List<VideoShortSegment> {
+        val cleanKey = videoKey.trim()
+        if (cleanKey.isEmpty()) return emptyList()
+        val root = readVideoShortsMap()
+        val updated = getVideoShorts(cleanKey).filterNot { it.id == segmentId }
+        if (updated.isEmpty()) {
+            root.remove(cleanKey)
+        } else {
+            root.put(cleanKey, JSONArray().apply { updated.forEach { put(it.toJson()) } })
+        }
+        prefs.edit().putString(KEY_VIDEO_SHORTS_JSON, root.toString()).apply()
         return updated
     }
 
@@ -1517,6 +1627,10 @@ class XopenerRepository(context: Context) {
             put("askBeforeDownload", _askBeforeDownload.value)
             put("defaultDownloadFolderName", _defaultDownloadFolderName.value)
             _defaultDownloadTreeUri.value?.let { put("defaultDownloadTreeUri", it) }
+            put("videoDownloadFolderName", _videoDownloadFolderName.value)
+            _videoDownloadTreeUri.value?.let { put("videoDownloadTreeUri", it) }
+            put("videoDisplaySettings", _videoDisplaySettings.value.toJson())
+            put("shortsDisplaySettings", _shortsDisplaySettings.value.toJson())
             put("videoPlayerFolderName", _videoPlayerFolderName.value)
             _videoPlayerFolderUri.value?.let { put("videoPlayerFolderUri", it) }
             put("uBlockSeeded", prefs.getBoolean(KEY_UBLOCK_SEEDED, false))
@@ -1584,6 +1698,7 @@ class XopenerRepository(context: Context) {
         }
 
         val videoTimestampsObj = readVideoTimestampsMap()
+        val videoShortsObj = readVideoShortsMap()
 
         return JSONObject().apply {
             put("general", general)
@@ -1593,6 +1708,9 @@ class XopenerRepository(context: Context) {
             put("watchedVideos", watchedVideosObj)
             if (videoTimestampsObj.length() > 0) {
                 put("videoTimestamps", videoTimestampsObj)
+            }
+            if (videoShortsObj.length() > 0) {
+                put("videoShorts", videoShortsObj)
             }
             if (_rememberSession.value && !_hideAllMode.value) {
                 prefs.getString(KEY_SAVED_SESSION_JSON, null)?.takeIf { it.isNotBlank() }?.let {
@@ -1712,6 +1830,32 @@ class XopenerRepository(context: Context) {
                     _defaultDownloadTreeUri.value = treeUriStr
                     _defaultDownloadFolderName.value = folderName
                 }
+            }
+            val videoDlTreeUriStr = g.optString("videoDownloadTreeUri").trim()
+            if (videoDlTreeUriStr.isNotEmpty()) {
+                val hasWritePerm = runCatching {
+                    val target = Uri.parse(videoDlTreeUriStr)
+                    appContext.contentResolver.persistedUriPermissions.any {
+                        it.uri == target && it.isWritePermission
+                    }
+                }.getOrDefault(false)
+                if (hasWritePerm) {
+                    val folderName = g.optString("videoDownloadFolderName", "")
+                    editor.putString(KEY_VIDEO_DOWNLOAD_TREE_URI, videoDlTreeUriStr)
+                    editor.putString(KEY_VIDEO_DOWNLOAD_FOLDER_NAME, folderName)
+                    _videoDownloadTreeUri.value = videoDlTreeUriStr
+                    _videoDownloadFolderName.value = folderName
+                }
+            }
+            g.optJSONObject("videoDisplaySettings")?.let { obj ->
+                val parsed = VideoDisplaySettings.fromJson(obj, VideoAspectMode.ORIGINAL)
+                editor.putString(KEY_VIDEO_DISPLAY_SETTINGS, parsed.toJson().toString())
+                _videoDisplaySettings.value = parsed
+            }
+            g.optJSONObject("shortsDisplaySettings")?.let { obj ->
+                val parsed = VideoDisplaySettings.fromJson(obj, VideoAspectMode.RATIO_9_16)
+                editor.putString(KEY_SHORTS_DISPLAY_SETTINGS, parsed.toJson().toString())
+                _shortsDisplaySettings.value = parsed
             }
             val videoTreeUriStr = g.optString("videoPlayerFolderUri").trim()
             if (videoTreeUriStr.isNotEmpty()) {
@@ -1880,6 +2024,25 @@ class XopenerRepository(context: Context) {
             editor.putString(KEY_VIDEO_TIMESTAMPS_JSON, cleaned.toString())
         }
 
+        root.optJSONObject("videoShorts")?.let { vs ->
+            val cleaned = JSONObject()
+            val keys = vs.keys()
+            while (keys.hasNext()) {
+                val videoKey = keys.next().trim()
+                if (videoKey.isEmpty()) continue
+                val arr = vs.optJSONArray(videoKey) ?: continue
+                val validArr = JSONArray()
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    VideoShortSegment.fromJson(obj, videoKey)?.let { validArr.put(it.toJson()) }
+                }
+                if (validArr.length() > 0) {
+                    cleaned.put(videoKey, validArr)
+                }
+            }
+            editor.putString(KEY_VIDEO_SHORTS_JSON, cleaned.toString())
+        }
+
         val restoredSessionJson = root.optString("savedSessionJson", "").trim()
         if (restoredSessionJson.isNotEmpty() && _rememberSession.value && !_hideAllMode.value) {
             editor.putString(KEY_SAVED_SESSION_JSON, restoredSessionJson)
@@ -1934,10 +2097,15 @@ class XopenerRepository(context: Context) {
         private const val KEY_ASK_BEFORE_DOWNLOAD = "ask_before_download"
         private const val KEY_DEFAULT_DOWNLOAD_TREE_URI = "default_download_tree_uri"
         private const val KEY_DEFAULT_DOWNLOAD_FOLDER_NAME = "default_download_folder_name"
+        private const val KEY_VIDEO_DOWNLOAD_TREE_URI = "video_download_tree_uri"
+        private const val KEY_VIDEO_DOWNLOAD_FOLDER_NAME = "video_download_folder_name"
+        private const val KEY_VIDEO_DISPLAY_SETTINGS = "video_display_settings_json"
+        private const val KEY_SHORTS_DISPLAY_SETTINGS = "shorts_display_settings_json"
         private const val KEY_VIDEO_PLAYER_FOLDER_URI = "video_player_folder_uri"
         private const val KEY_VIDEO_PLAYER_FOLDER_NAME = "video_player_folder_name"
         private const val KEY_WATCHED_VIDEOS_PREFIX = "watched_videos_"
         private const val KEY_VIDEO_TIMESTAMPS_JSON = "video_timestamps_json"
+        private const val KEY_VIDEO_SHORTS_JSON = "video_shorts_json"
         private const val KEY_SAVED_SESSION_JSON = "saved_session_json"
         private const val KEY_ADBLOCK_ENABLED = "adblock_enabled"
         private const val KEY_ADBLOCK_COSMETIC = "adblock_cosmetic"
